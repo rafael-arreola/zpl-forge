@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::{
     FontManager, ZplError, ZplResult,
     ast::{cmd, parse_zpl},
     engine::{backend, common, font, intr},
-    forge::zpl::{ZplExportOptions, replace_vars, transpile_commands},
+    forge::zpl::{
+        DiagnosticKind, DiagnosticSeverity, MissingVariablePolicy, VariableResolver, ZplDiagnostic,
+        ZplExportOptions, transpile_commands_with_policy,
+    },
 };
 
 /// One wrapped line produced by `^FB` formatting.
@@ -222,7 +225,13 @@ pub struct ZplEngine {
     height: common::Unit,
     resolution: common::Resolution,
     fonts: Option<Arc<font::FontManager>>,
+    missing_variable_policy: MissingVariablePolicy,
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ZplEngine>();
+};
 
 impl ZplEngine {
     /// Creates a new `ZplEngine` instance by parsing a ZPL string.
@@ -259,7 +268,203 @@ impl ZplEngine {
             height,
             resolution,
             fonts: None,
+            missing_variable_policy: MissingVariablePolicy::default(),
         })
+    }
+
+    /// Configures how missing `{{var}}` placeholders are handled during rendering and export.
+    pub fn with_missing_variable_policy(mut self, policy: MissingVariablePolicy) -> Self {
+        self.missing_variable_policy = policy;
+        self
+    }
+
+    /// Returns a deduplicated, insertion-ordered list of template variable names referenced
+    /// across `^FD`, `^FV`, `^GIC`, and `^IFC` commands.
+    pub fn variables(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push = |name: &str| {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
+        };
+
+        for command in &self.commands {
+            match command {
+                cmd::Command::FieldData { data }
+                | cmd::Command::FieldVariableData { data }
+                | cmd::Command::CustomImage { data, .. } => {
+                    let compiled = common::TemplateString::compile(data);
+                    for var in compiled.raw_variables() {
+                        push(var);
+                    }
+                }
+                cmd::Command::IfCondition { variable, value } => {
+                    let pred = common::IfPredicate::from_parts(variable, value);
+                    push(pred.variable());
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Inspects the parsed label and returns non-fatal diagnostics for unsupported commands,
+    /// custom `zpl-forge` extensions, and elements positioned outside the label bounds.
+    pub fn diagnostics(&self) -> Vec<ZplDiagnostic> {
+        let mut diags = Vec::new();
+
+        for command in &self.commands {
+            match command {
+                cmd::Command::UnsupportedCommand { command, args } => {
+                    diags.push(ZplDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        kind: DiagnosticKind::UnsupportedCommand,
+                        message: format!("Unsupported command {command}{args}"),
+                    });
+                }
+                cmd::Command::CustomImage { .. } => {
+                    diags.push(ZplDiagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        kind: DiagnosticKind::CustomExtension,
+                        message: "Custom extension command ^GIC used".into(),
+                    });
+                }
+                cmd::Command::GraphicTextColor { .. } => {
+                    diags.push(ZplDiagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        kind: DiagnosticKind::CustomExtension,
+                        message: "Custom extension command ^GTC used".into(),
+                    });
+                }
+                cmd::Command::GraphicLineColor { .. } => {
+                    diags.push(ZplDiagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        kind: DiagnosticKind::CustomExtension,
+                        message: "Custom extension command ^GLC used".into(),
+                    });
+                }
+                cmd::Command::IfCondition { .. } => {
+                    diags.push(ZplDiagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        kind: DiagnosticKind::CustomExtension,
+                        message: "Custom extension command ^IFC used".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if let Ok((label_w, label_h)) = self.page_dimensions() {
+            let check_bounds = |diags: &mut Vec<ZplDiagnostic>,
+                                x: u32,
+                                y: u32,
+                                w: u32,
+                                h: u32,
+                                label: &str| {
+                let right = x.saturating_add(w);
+                let bottom = y.saturating_add(h);
+                if x >= label_w || y >= label_h || right > label_w || bottom > label_h {
+                    diags.push(ZplDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        kind: DiagnosticKind::OutOfBounds,
+                        message: format!(
+                            "{label} at ({x}, {y}) size {w}x{h} exceeds label bounds {label_w}x{label_h}"
+                        ),
+                    });
+                }
+            };
+
+            for instruction in &self.instructions {
+                match instruction {
+                    common::ZplInstruction::PageBreak => {}
+                    common::ZplInstruction::Text { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "Text");
+                    }
+                    common::ZplInstruction::GraphicBox {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => check_bounds(&mut diags, *x, *y, *width, *height, "GraphicBox"),
+                    common::ZplInstruction::GraphicCircle { x, y, radius, .. } => {
+                        let d = radius.saturating_mul(2);
+                        check_bounds(&mut diags, *x, *y, d, d, "GraphicCircle");
+                    }
+                    common::ZplInstruction::GraphicEllipse {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => check_bounds(&mut diags, *x, *y, *width, *height, "GraphicEllipse"),
+                    common::ZplInstruction::GraphicDiagonal {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => check_bounds(&mut diags, *x, *y, *width, *height, "GraphicDiagonal"),
+                    common::ZplInstruction::GraphicField {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => check_bounds(&mut diags, *x, *y, *width, *height, "GraphicField"),
+                    common::ZplInstruction::CustomImage {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => check_bounds(&mut diags, *x, *y, *width, *height, "CustomImage"),
+                    common::ZplInstruction::Code128 { x, y, height, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, *height, "Code128");
+                    }
+                    common::ZplInstruction::Code39 { x, y, height, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, *height, "Code39");
+                    }
+                    common::ZplInstruction::Barcode1D { x, y, height, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, *height, "Barcode1D");
+                    }
+                    common::ZplInstruction::QRCode { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "QRCode");
+                    }
+                    common::ZplInstruction::DataMatrix { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "DataMatrix");
+                    }
+                    common::ZplInstruction::Pdf417 { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "Pdf417");
+                    }
+                    common::ZplInstruction::MicroPdf417 { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "MicroPdf417");
+                    }
+                    common::ZplInstruction::AztecCode { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "AztecCode");
+                    }
+                    common::ZplInstruction::GS1DataBar { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "GS1DataBar");
+                    }
+                    common::ZplInstruction::Codablock { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "Codablock");
+                    }
+                    common::ZplInstruction::Code49 { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "Code49");
+                    }
+                    common::ZplInstruction::MaxiCode { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "MaxiCode");
+                    }
+                    common::ZplInstruction::Tlc39 { x, y, .. } => {
+                        check_bounds(&mut diags, *x, *y, 0, 0, "Tlc39");
+                    }
+                }
+            }
+        }
+
+        diags
     }
 
     /// Returns the print width specified by `^PW`, if present in the ZPL.
@@ -292,47 +497,70 @@ impl ZplEngine {
         Ok((width, height))
     }
 
-    /// Renders the parsed instructions using the provided backend.
-    pub fn render<B: backend::ZplForgeBackend>(
+    /// Renders the parsed instructions into an existing backend without consuming it.
+    ///
+    /// Calls `backend.reset()` before configuring page dimensions and fonts so the caller
+    /// can reuse the same backend instance across multiple renders.
+    pub fn render_with<B: backend::ZplForgeBackend, V: VariableResolver + ?Sized>(
         &self,
-        mut backend: B,
-        variables: &HashMap<String, String>,
-    ) -> ZplResult<Vec<u8>> {
+        backend: &mut B,
+        variables: &V,
+    ) -> ZplResult<()> {
         let (w_dots, h_dots) = self.page_dimensions()?;
-        let font_manager = if let Some(fonts) = &self.fonts {
-            fonts.clone()
-        } else {
-            Arc::new(FontManager::default())
+        let font_manager = match &self.fonts {
+            Some(fonts) => fonts.clone(),
+            None => FontManager::shared_default(),
         };
 
+        backend.reset();
         backend.setup_page(w_dots as f64, h_dots as f64, self.resolution.dpi());
-        backend.setup_font_manager(&font_manager);
+        backend.setup_font_manager(font_manager.clone());
 
-        self.render_instructions(&mut backend, variables, &font_manager)?;
+        self.render_instructions(backend, variables, &font_manager)
+    }
 
+    /// Renders the parsed instructions using any [`VariableResolver`] and returns the output bytes.
+    pub fn render_resolved<B: backend::ZplForgeBackend, V: VariableResolver + ?Sized>(
+        &self,
+        mut backend: B,
+        variables: &V,
+    ) -> ZplResult<Vec<u8>> {
+        self.render_with(&mut backend, variables)?;
         backend.finalize()
+    }
+
+    /// Renders the parsed instructions using the provided backend.
+    ///
+    /// Retains `&HashMap<String, String>` to avoid type-inference ambiguity on `&HashMap::new()`.
+    /// For zero-copy resolvers (`&[(&str, &str)]`, `BTreeMap`, `()`, `FnResolver`), use
+    /// [`Self::render_with`] or [`Self::render_resolved`].
+    pub fn render<B: backend::ZplForgeBackend>(
+        &self,
+        backend: B,
+        variables: &HashMap<String, String>,
+    ) -> ZplResult<Vec<u8>> {
+        self.render_resolved(backend, variables)
     }
 
     /// Renders the same parsed template multiple times into a single multi-page document,
     /// using a different set of variables for each page.
-    pub fn render_pages<B: backend::ZplForgeBackend>(
+    pub fn render_pages<B: backend::ZplForgeBackend, V: VariableResolver>(
         &self,
         mut backend: B,
-        pages_variables: &[HashMap<String, String>],
+        pages_variables: &[V],
     ) -> ZplResult<Vec<u8>> {
         if pages_variables.is_empty() {
             return Ok(Vec::new());
         }
 
         let (w_dots, h_dots) = self.page_dimensions()?;
-        let font_manager = if let Some(fonts) = &self.fonts {
-            fonts.clone()
-        } else {
-            Arc::new(FontManager::default())
+        let font_manager = match &self.fonts {
+            Some(fonts) => fonts.clone(),
+            None => FontManager::shared_default(),
         };
 
         backend.setup_page(w_dots as f64, h_dots as f64, self.resolution.dpi());
-        backend.setup_font_manager(&font_manager);
+        backend.setup_font_manager(font_manager.clone());
 
         for (page_idx, variables) in pages_variables.iter().enumerate() {
             if page_idx > 0 {
@@ -347,42 +575,44 @@ impl ZplEngine {
     /// Renders the label directly to native vector PDF bytes using default backend settings.
     #[cfg(feature = "pdf")]
     pub fn to_pdf(&self) -> ZplResult<Vec<u8>> {
-        self.render(
-            crate::forge::pdf_native::PdfNativeBackend::new(),
-            &HashMap::new(),
-        )
+        self.render_resolved(crate::forge::pdf_native::PdfNativeBackend::new(), &())
     }
 
     /// Renders the label directly to PNG image bytes using default backend settings.
     #[cfg(feature = "png")]
     pub fn to_png(&self) -> ZplResult<Vec<u8>> {
-        self.render(crate::forge::png::PngBackend::new(), &HashMap::new())
+        self.render_resolved(crate::forge::png::PngBackend::new(), &())
     }
 
     /// Exports the parsed template as official, printer-ready ZPL II text using default options.
-    pub fn to_zpl(&self, variables: &HashMap<String, String>) -> ZplResult<String> {
+    pub fn to_zpl<V: VariableResolver + ?Sized>(&self, variables: &V) -> ZplResult<String> {
         self.to_zpl_with_options(variables, &ZplExportOptions::default())
     }
 
     /// Exports the parsed template as official ZPL II text with custom export options.
-    pub fn to_zpl_with_options(
+    pub fn to_zpl_with_options<V: VariableResolver + ?Sized>(
         &self,
-        variables: &HashMap<String, String>,
+        variables: &V,
         options: &ZplExportOptions,
     ) -> ZplResult<String> {
-        transpile_commands(&self.commands, variables, options)
+        transpile_commands_with_policy(
+            &self.commands,
+            variables,
+            options,
+            self.missing_variable_policy,
+        )
     }
 
     /// Exports the parsed template multiple times into a single concatenated official ZPL II
     /// stream, using a different variable map for each label.
-    pub fn to_zpl_pages(&self, pages_variables: &[HashMap<String, String>]) -> ZplResult<String> {
+    pub fn to_zpl_pages<V: VariableResolver>(&self, pages_variables: &[V]) -> ZplResult<String> {
         self.to_zpl_pages_with_options(pages_variables, &ZplExportOptions::default())
     }
 
     /// Exports multiple templated labels into a single official ZPL II stream with custom options.
-    pub fn to_zpl_pages_with_options(
+    pub fn to_zpl_pages_with_options<V: VariableResolver>(
         &self,
-        pages_variables: &[HashMap<String, String>],
+        pages_variables: &[V],
         options: &ZplExportOptions,
     ) -> ZplResult<String> {
         if pages_variables.is_empty() {
@@ -391,7 +621,12 @@ impl ZplEngine {
 
         let mut output = String::new();
         for (idx, vars) in pages_variables.iter().enumerate() {
-            let page_zpl = transpile_commands(&self.commands, vars, options)?;
+            let page_zpl = transpile_commands_with_policy(
+                &self.commands,
+                vars,
+                options,
+                self.missing_variable_policy,
+            )?;
             if page_zpl.is_empty() {
                 continue;
             }
@@ -404,10 +639,10 @@ impl ZplEngine {
     }
 
     /// Helper method to execute the parsed instructions on the provided backend.
-    fn render_instructions<B: backend::ZplForgeBackend>(
+    fn render_instructions<B: backend::ZplForgeBackend, V: VariableResolver + ?Sized>(
         &self,
         backend: &mut B,
-        variables: &HashMap<String, String>,
+        variables: &V,
         font_manager: &FontManager,
     ) -> ZplResult<()> {
         for (idx, instruction) in self.instructions.iter().enumerate() {
@@ -442,11 +677,13 @@ impl ZplEngine {
                 common::ZplInstruction::Tlc39 { condition, .. } => condition,
             };
 
-            if let Some((var, expected)) = condition
-                && variables.get(var) != Some(expected)
+            if let Some(predicate) = condition
+                && !predicate.matches(variables)
             {
                 continue;
             }
+
+            let policy = self.missing_variable_policy;
 
             match instruction {
                 common::ZplInstruction::PageBreak => {}
@@ -463,7 +700,7 @@ impl ZplEngine {
                     color,
                     block,
                 } => {
-                    let resolved = replace_vars(text, variables);
+                    let resolved = text.resolve(variables, policy)?;
                     #[cfg(any(feature = "png", feature = "pdf"))]
                     let (baseline, cell_h) = {
                         let layout = font_manager.text_layout(*font, *height, *width);
@@ -498,7 +735,7 @@ impl ZplEngine {
                             *orientation,
                             &resolved,
                             *reverse_print,
-                            color.clone(),
+                            color.map(common::format_hex_color),
                         )?;
                         continue;
                     };
@@ -574,7 +811,7 @@ impl ZplEngine {
                                         *orientation,
                                         word,
                                         *reverse_print,
-                                        color.clone(),
+                                        color.map(common::format_hex_color),
                                     )?;
                                     if (wi as i64) < gaps {
                                         let extra = if (wi as i64) < remainder { 1 } else { 0 };
@@ -601,7 +838,7 @@ impl ZplEngine {
                             *orientation,
                             &line.text,
                             *reverse_print,
-                            color.clone(),
+                            color.map(common::format_hex_color),
                         )?;
                     }
                 }
@@ -629,7 +866,7 @@ impl ZplEngine {
                         *height,
                         *thickness,
                         *color,
-                        custom_color.clone(),
+                        custom_color.map(common::format_hex_color),
                         *rounding,
                         *reverse_print,
                     )?;
@@ -655,7 +892,7 @@ impl ZplEngine {
                         *radius,
                         *thickness,
                         *color,
-                        custom_color.clone(),
+                        custom_color.map(common::format_hex_color),
                         *reverse_print,
                     )?;
                 }
@@ -682,7 +919,7 @@ impl ZplEngine {
                         *height,
                         *thickness,
                         *color,
-                        custom_color.clone(),
+                        custom_color.map(common::format_hex_color),
                         *reverse_print,
                     )?;
                 }
@@ -735,7 +972,7 @@ impl ZplEngine {
                             check_digit: *check_digit,
                             mode: *mode,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -759,7 +996,7 @@ impl ZplEngine {
                         *magnification,
                         *error_correction,
                         *mask,
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -802,7 +1039,7 @@ impl ZplEngine {
                             start_char: *start_char,
                             stop_char: *stop_char,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -830,7 +1067,7 @@ impl ZplEngine {
                         *height,
                         *thickness,
                         *color,
-                        custom_color.clone(),
+                        custom_color.map(common::format_hex_color),
                         *diagonal_orientation,
                         *reverse_print,
                     )?;
@@ -863,7 +1100,7 @@ impl ZplEngine {
                             escape_char: *escape_char,
                             aspect_ratio: *aspect_ratio,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -898,7 +1135,7 @@ impl ZplEngine {
                             rows: *rows,
                             truncate: *truncate,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -931,7 +1168,7 @@ impl ZplEngine {
                         *ratio,
                         *interpretation_line,
                         *interpretation_line_above,
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -953,7 +1190,7 @@ impl ZplEngine {
                         gy,
                         *width,
                         *height,
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                     )?;
                 }
                 common::ZplInstruction::MicroPdf417 {
@@ -977,7 +1214,7 @@ impl ZplEngine {
                         *orientation,
                         *height,
                         *mode,
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1007,7 +1244,7 @@ impl ZplEngine {
                             symbols_count: *symbols_count,
                             id_field: id_field.as_deref(),
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1040,7 +1277,7 @@ impl ZplEngine {
                             height: *height,
                             segment_width: *segment_width,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1075,7 +1312,7 @@ impl ZplEngine {
                             rows: *rows,
                             mode: *mode,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1106,7 +1343,7 @@ impl ZplEngine {
                             interpretation_line: *interpretation_line,
                             mode: *mode,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1128,7 +1365,7 @@ impl ZplEngine {
                             symbol_number: *symbol_number,
                             total_symbols: *total_symbols,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1161,7 +1398,7 @@ impl ZplEngine {
                             mpdf_width: *mpdf_width,
                             mpdf_row_height: *mpdf_row_height,
                         },
-                        &replace_vars(data, variables),
+                        &data.resolve(variables, policy)?,
                         *reverse_print,
                     )?;
                 }
@@ -1282,9 +1519,313 @@ mod tests {
                 ..
             } => {
                 assert_eq!((*x, *y, *width, *height), (10, 10, 16, 3));
-                assert_eq!(data, &[0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00]);
+                assert_eq!(&**data, &[0xC0, 0x00, 0xC0, 0x00, 0xC0, 0x00]);
             }
             other => panic!("Expected GraphicField, got {other:?}"),
         }
+    }
+
+    struct CountingBackend {
+        resets: usize,
+        texts: Vec<String>,
+        colors: Vec<Option<String>>,
+    }
+
+    impl CountingBackend {
+        fn new() -> Self {
+            Self {
+                resets: 0,
+                texts: Vec::new(),
+                colors: Vec::new(),
+            }
+        }
+    }
+
+    impl backend::ZplForgeBackend for CountingBackend {
+        fn setup_page(&mut self, _w: f64, _h: f64, _res: f32) {}
+        fn setup_font_manager(&mut self, _fm: Arc<FontManager>) {}
+        fn reset(&mut self) {
+            self.resets += 1;
+            self.texts.clear();
+            self.colors.clear();
+        }
+        fn draw_text(
+            &mut self,
+            _x: u32,
+            _y: u32,
+            _font: char,
+            _h: Option<u32>,
+            _w: Option<u32>,
+            _o: char,
+            text: &str,
+            _rev: bool,
+            color: Option<String>,
+        ) -> ZplResult<()> {
+            self.texts.push(text.to_owned());
+            self.colors.push(color);
+            Ok(())
+        }
+        fn draw_graphic_box(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: char,
+            _: Option<String>,
+            _: u32,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_graphic_circle(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: char,
+            _: Option<String>,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_graphic_ellipse(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: char,
+            _: Option<String>,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_graphic_field(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &[u8],
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_graphic_image_custom(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &str,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_code128(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: char,
+            _: u32,
+            _: u32,
+            _: char,
+            _: char,
+            _: char,
+            _: char,
+            _: &str,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_qr_code(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: char,
+            _: u32,
+            _: u32,
+            _: char,
+            _: u32,
+            _: &str,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_barcode_1d(
+            &mut self,
+            _: common::Barcode1DKind,
+            _: u32,
+            _: u32,
+            _: char,
+            _: u32,
+            _: u32,
+            _: f32,
+            _: char,
+            _: char,
+            _: char,
+            _: &str,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_graphic_diagonal(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: char,
+            _: Option<String>,
+            _: char,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_datamatrix(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: char,
+            _: u32,
+            _: &str,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_pdf417(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: char,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &str,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_code39(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: char,
+            _: char,
+            _: u32,
+            _: u32,
+            _: f32,
+            _: char,
+            _: char,
+            _: &str,
+            _: bool,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn finalize(&mut self) -> ZplResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn template_string_static_fast_path_and_policies() {
+        let stat = common::TemplateString::compile("plain text");
+        assert!(stat.is_static());
+        assert_eq!(stat.as_static(), Some("plain text"));
+        assert_eq!(
+            stat.resolve(&(), MissingVariablePolicy::Error).unwrap(),
+            "plain text"
+        );
+
+        let comp = common::TemplateString::compile("Hi {{name}}, {{role}}!");
+        assert!(!comp.is_static());
+        let vars: Vec<&str> = comp.raw_variables().collect();
+        assert_eq!(vars, vec!["name", "role"]);
+        assert_eq!(
+            comp.resolve(&[("name", "Ana")], MissingVariablePolicy::KeepLiteral)
+                .unwrap(),
+            "Hi Ana, {{role}}!"
+        );
+        assert_eq!(
+            comp.resolve(&[("name", "Ana")], MissingVariablePolicy::Empty)
+                .unwrap(),
+            "Hi Ana, !"
+        );
+        assert!(
+            comp.resolve(&[("name", "Ana")], MissingVariablePolicy::Error)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn render_with_reuses_backend_and_evaluates_colors_and_ifc() {
+        let engine = ZplEngine::new(
+            "^XA^GTC#f0a^FO10,10^FD{{name}}^FS^FO10,40^IFCvip,^FDVIP^FS^FO10,70^IFC!banned,^FDOK^FS^XZ",
+            common::Unit::Dots(200),
+            common::Unit::Dots(200),
+            common::Resolution::Dpi203,
+        )
+        .unwrap()
+        .with_missing_variable_policy(MissingVariablePolicy::Empty);
+
+        let mut backend = CountingBackend::new();
+        engine
+            .render_with(&mut backend, &[("name", "Ada"), ("vip", "1")])
+            .unwrap();
+        assert_eq!(backend.resets, 1);
+        assert_eq!(backend.texts, vec!["Ada", "VIP", "OK"]);
+        assert_eq!(backend.colors[0].as_deref(), Some("#FF00AA"));
+
+        engine
+            .render_with(&mut backend, &[("banned", "yes")])
+            .unwrap();
+        assert_eq!(backend.resets, 2);
+        assert_eq!(backend.texts, vec![""]);
+    }
+
+    #[test]
+    fn variables_and_diagnostics_report_expected_entries() {
+        let engine = ZplEngine::new(
+            "^XA^GTC#FF0000^ZZ1^FO10,10^IFCflag,^FD{{a}} {{a}} {{b}}^FS^FO500,10^GB100,20,2^FS^XZ",
+            common::Unit::Dots(200),
+            common::Unit::Dots(200),
+            common::Resolution::Dpi203,
+        )
+        .unwrap();
+
+        assert_eq!(engine.variables(), vec!["flag", "a", "b"]);
+
+        let diags = engine.diagnostics();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::UnsupportedCommand
+                    && d.severity == DiagnosticSeverity::Warning)
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::CustomExtension
+                    && d.severity == DiagnosticSeverity::Info)
+        );
+        assert!(
+            diags.iter().any(|d| d.kind == DiagnosticKind::OutOfBounds
+                && d.severity == DiagnosticSeverity::Warning)
+        );
+    }
+
+    #[test]
+    fn invalid_hex_color_rejected_eagerly_in_ir() {
+        let res = ZplEngine::new(
+            "^XA^GTC#ZZZZZZ^FO10,10^FDHi^FS^XZ",
+            common::Unit::Dots(200),
+            common::Unit::Dots(200),
+            common::Resolution::Dpi203,
+        );
+        assert!(res.is_err());
     }
 }

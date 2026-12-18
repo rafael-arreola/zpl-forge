@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{common, state};
 use crate::ast::cmd;
@@ -22,7 +23,7 @@ struct StoredGraphic {
     width: u32,
     height: u32,
     bytes_per_row: usize,
-    data: Vec<u8>,
+    data: Arc<[u8]>,
 }
 
 /// Maps Windows-1252 (`^CI27`) bytes `0x80..=0x9F` to their Unicode code points.
@@ -127,11 +128,11 @@ pub(crate) fn unescape_hex_template(
 }
 
 /// Scales a 1-bpp monochrome bitmap by integer magnification factors `(mx, my)` (clamped to `1..=10`).
-fn magnify_bitmap(stored: &StoredGraphic, mx: u32, my: u32) -> ZplResult<(u32, u32, Vec<u8>)> {
+fn magnify_bitmap(stored: &StoredGraphic, mx: u32, my: u32) -> ZplResult<(u32, u32, Arc<[u8]>)> {
     let mx = mx.clamp(1, 10);
     let my = my.clamp(1, 10);
     if mx == 1 && my == 1 {
-        return Ok((stored.width, stored.height, stored.data.clone()));
+        return Ok((stored.width, stored.height, Arc::clone(&stored.data)));
     }
     let out_w = stored
         .width
@@ -163,7 +164,7 @@ fn magnify_bitmap(stored: &StoredGraphic, mx: u32, my: u32) -> ZplResult<(u32, u
             }
         }
     }
-    Ok((out_w, out_h, out))
+    Ok((out_w, out_h, Arc::from(out)))
 }
 
 /// A builder that converts a sequence of AST commands into renderable instructions.
@@ -205,6 +206,9 @@ impl<'a> ZplInstructionBuilder<'a> {
         let mut meta = LabelMetadata::default();
         let mut seen_start_format = false;
         let mut field_font_overridden = false;
+        let mut current_text_rgb: Option<[u8; 3]> = None;
+        let mut current_line_rgb: Option<[u8; 3]> = None;
+        let mut pending_graphic_arc: Option<Arc<[u8]>> = None;
 
         for command in self.commands {
             let was_comment = self.state.just_saw_comment;
@@ -220,11 +224,15 @@ impl<'a> ZplInstructionBuilder<'a> {
                     }
                     seen_start_format = true;
                     self.state.reset_label_state();
+                    current_text_rgb = None;
+                    current_line_rgb = None;
                     field_font_overridden = false;
                 }
 
                 cmd::Command::EndFormat => {
                     self.state.reset_label_state();
+                    current_text_rgb = None;
+                    current_line_rgb = None;
                     field_font_overridden = false;
                 }
 
@@ -440,10 +448,14 @@ impl<'a> ZplInstructionBuilder<'a> {
                 }
 
                 cmd::Command::GraphicTextColor { color } => {
+                    let rgb = crate::forge::parse_hex_color(Some(color))?;
+                    current_text_rgb = Some(rgb);
                     self.state.font.color = Some(color.clone());
                 }
 
                 cmd::Command::GraphicLineColor { color } => {
+                    let rgb = crate::forge::parse_hex_color(Some(color))?;
+                    current_line_rgb = Some(rgb);
                     self.state.attributes.custom_line_color = Some(color.clone());
                 }
 
@@ -487,7 +499,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                             width,
                             height,
                             bytes_per_row: *bytes_per_row as usize,
-                            data: bytes,
+                            data: Arc::from(bytes),
                         },
                     );
                 }
@@ -503,7 +515,8 @@ impl<'a> ZplInstructionBuilder<'a> {
                         magnify_bitmap(stored, mx.unwrap_or(1), my.unwrap_or(1))?;
                     self.state.metrics.width = width;
                     self.state.metrics.height = height;
-                    self.state.graphic_data = Some(bytes);
+                    pending_graphic_arc = Some(bytes);
+                    self.state.graphic_data = None;
                     self.state.instruction_type = Some(state::ZplInstructionType::GraphicField);
                 }
 
@@ -553,7 +566,8 @@ impl<'a> ZplInstructionBuilder<'a> {
                     bytes.resize(size, 0);
                     self.state.metrics.width = width;
                     self.state.metrics.height = height;
-                    self.state.graphic_data = Some(bytes);
+                    pending_graphic_arc = Some(Arc::from(bytes));
+                    self.state.graphic_data = None;
                     self.state.instruction_type = Some(state::ZplInstructionType::GraphicField);
                 }
 
@@ -910,9 +924,15 @@ impl<'a> ZplInstructionBuilder<'a> {
                     let x = raw_x.saturating_add(self.state.label_home.x);
                     let y = raw_y.saturating_add(self.state.label_home.y);
 
-                    let data = self.state.value.take().unwrap_or_default();
+                    let raw_data = self.state.value.take().unwrap_or_default();
+                    let is_empty_data = raw_data.is_empty();
+                    let data = common::TemplateString::compile(&raw_data);
                     let reverse_print = self.state.reverse ^ self.state.label_reverse;
-                    let condition = self.state.condition.take();
+                    let condition = self
+                        .state
+                        .condition
+                        .take()
+                        .map(|(v, e)| common::IfPredicate::from_parts(&v, &e));
                     let default_orient = self.state.default_orientation;
 
                     let before_len = instructions.len();
@@ -927,7 +947,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     height: self.state.metrics.height,
                                     thickness: self.state.metrics.thickness,
                                     color: self.state.attributes.line_color.unwrap_or('B'),
-                                    custom_color: self.state.attributes.custom_line_color.clone(),
+                                    custom_color: current_line_rgb,
                                     rounding: self.state.params.rounding,
                                     reverse_print,
                                     condition,
@@ -940,7 +960,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     radius: self.state.metrics.width / 2,
                                     thickness: self.state.metrics.thickness,
                                     color: self.state.attributes.line_color.unwrap_or('B'),
-                                    custom_color: self.state.attributes.custom_line_color.clone(),
+                                    custom_color: current_line_rgb,
                                     reverse_print,
                                     condition,
                                 });
@@ -953,13 +973,16 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     height: self.state.metrics.height,
                                     thickness: self.state.metrics.thickness,
                                     color: self.state.attributes.line_color.unwrap_or('B'),
-                                    custom_color: self.state.attributes.custom_line_color.clone(),
+                                    custom_color: current_line_rgb,
                                     reverse_print,
                                     condition,
                                 });
                             }
                             state::ZplInstructionType::GraphicField => {
-                                if let Some(g_data) = self.state.graphic_data.take() {
+                                let g_data = pending_graphic_arc
+                                    .take()
+                                    .or_else(|| self.state.graphic_data.take().map(Arc::from));
+                                if let Some(g_data) = g_data {
                                     instructions.push(common::ZplInstruction::GraphicField {
                                         x,
                                         y,
@@ -1097,7 +1120,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     height: self.state.metrics.height,
                                     thickness: self.state.metrics.thickness,
                                     color: self.state.attributes.line_color.unwrap_or('B'),
-                                    custom_color: self.state.attributes.custom_line_color.clone(),
+                                    custom_color: current_line_rgb,
                                     diagonal_orientation: self.state.attributes.mode.unwrap_or('R'),
                                     reverse_print,
                                     condition,
@@ -1326,13 +1349,13 @@ impl<'a> ZplInstructionBuilder<'a> {
                                         .unwrap_or(default_orient),
                                     text: data,
                                     reverse_print,
-                                    color: self.state.font.color.clone(),
+                                    color: current_text_rgb,
                                     block: self.state.field_block.take(),
                                     condition,
                                 });
                             }
                         }
-                    } else if !data.is_empty() {
+                    } else if !is_empty_data {
                         instructions.push(common::ZplInstruction::Text {
                             x,
                             y,
@@ -1342,7 +1365,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                             orientation: self.state.font.orientation.unwrap_or(default_orient),
                             text: data,
                             reverse_print,
-                            color: self.state.font.color.clone(),
+                            color: current_text_rgb,
                             block: self.state.field_block.take(),
                             condition,
                         });
@@ -1352,6 +1375,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                         meta.typeset_flags.push(is_typeset);
                     }
 
+                    pending_graphic_arc = None;
                     self.state.reset_field_state();
                     field_font_overridden = false;
                 }

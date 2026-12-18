@@ -1,7 +1,7 @@
 use nom::{
     Parser,
     bytes::complete::{tag, take_till},
-    combinator::{cut, map_res},
+    combinator::{cut, map_res, opt},
 };
 
 use super::{Res, Span, cmd_prefix, is_cmd_delim, param, parse_u32, take_cmd_args};
@@ -71,7 +71,7 @@ pub fn cmd_glc(input: Span) -> Res<cmd::Command> {
 }
 
 /// ^IFC - If Condition
-/// Format: ^IFC<variable>,<value>
+/// Format: ^IFC<variable>[,<value>]
 pub fn cmd_ifc(input: Span) -> Res<cmd::Command> {
     let (input, _) = cmd_prefix("^IFC").parse(input)?;
     let (input, variable) = cut(map_res(
@@ -86,12 +86,14 @@ pub fn cmd_ifc(input: Span) -> Res<cmd::Command> {
         },
     ))
     .parse(input)?;
-    let (input, _) = cut(tag(",")).parse(input)?;
-    let (input, value) = cut(map_res(
-        take_cmd_args,
-        |s: &str| -> Result<String, &'static str> { Ok(s.trim().to_owned()) },
-    ))
-    .parse(input)?;
+    let (input, value) = match opt(tag(",")).parse(input)? {
+        (input, Some(_)) => cut(map_res(
+            take_cmd_args,
+            |s: &str| -> Result<String, &'static str> { Ok(s.trim().to_owned()) },
+        ))
+        .parse(input)?,
+        (input, None) => (input, String::new()),
+    };
 
     Ok((input, cmd::Command::IfCondition { variable, value }))
 }

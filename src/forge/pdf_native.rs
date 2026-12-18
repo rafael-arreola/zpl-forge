@@ -4,7 +4,10 @@
 //! vector operations for maximum quality and minimal file size.
 
 use std::cmp::max;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as FmtWrite;
+use std::hash::Hasher;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -23,10 +26,11 @@ use crate::engine::{
     ZplForgeBackend,
 };
 use crate::{ZplError, ZplResult};
-use ab_glyph::{Font, FontArc};
+use ab_glyph::Font;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use lopdf::{Document, FontData, Object, Stream, dictionary};
+use lopdf::{Document, Object, Stream, dictionary};
+use subsetter::GlyphRemapper;
 
 /// Bézier control-point factor for approximating a quarter-circle arc.
 const KAPPA: f64 = 0.5522847498;
@@ -38,63 +42,120 @@ const POSTAL_SHORT_RATIO: f64 = 0.4;
 /// hex pitches (`pitch_x`), matching ISO/IEC 16023 (`0.63..4.43`).
 const MAXICODE_BULLSEYE_RINGS: [(f64, f64); 3] = [(0.63, 1.39), (2.15, 2.91), (3.67, 4.43)];
 
-// ─── WinAnsi (CP1252) encoding ──────────────────────────────────────────────
-//
-// Embedded fonts are declared with /Encoding WinAnsiEncoding, so text shown
-// with `Tj` must be CP1252 bytes — not UTF-8. This is what makes accented
-// characters (ñ, á, é...) render and copy correctly.
+// ─── Internal types & helpers ───────────────────────────────────────────────
 
-/// Unicode characters for CP1252 codes 0x80..=0x9F (`\u{0}` = undefined).
-const CP1252_80_9F: [char; 32] = [
-    '\u{20AC}', '\u{0}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{0}', '\u{017D}', '\u{0}',
-    '\u{0}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{0}', '\u{017E}', '\u{0178}',
-];
+type PdfColor = (f64, f64, f64);
 
-/// Encodes a Unicode char to its CP1252 byte, when representable.
-fn char_to_winansi(c: char) -> Option<u8> {
-    let cp = c as u32;
-    match cp {
-        0x20..=0x7E => Some(cp as u8),
-        // CP1252 0xA0..=0xFF is identical to Latin-1.
-        0xA0..=0xFF => Some(cp as u8),
-        _ => CP1252_80_9F
-            .iter()
-            .position(|&m| m == c && m != '\u{0}')
-            .map(|i| 0x80 + i as u8),
+/// FNV-1a 64-bit hash used for deterministic subset tags and image deduplication.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Content-based deduplication key for PDF Image XObjects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ImageDedupKey {
+    width: u32,
+    height: u32,
+    is_mask: bool,
+    len: usize,
+    fnv1a: u64,
+    siphash: u64,
+}
+
+fn image_dedup_key(width: u32, height: u32, is_mask: bool, data: &[u8]) -> ImageDedupKey {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(data);
+    ImageDedupKey {
+        width,
+        height,
+        is_mask,
+        len: data.len(),
+        fnv1a: fnv1a_64(data),
+        siphash: hasher.finish(),
     }
 }
 
-/// Decodes a CP1252 byte back to its Unicode char, when defined.
-fn winansi_to_char(code: u8) -> Option<char> {
-    match code {
-        0x20..=0x7E => Some(code as char),
-        0xA0..=0xFF => Some(code as char),
-        0x80..=0x9F => {
-            let c = CP1252_80_9F[(code - 0x80) as usize];
-            (c != '\u{0}').then_some(c)
+/// Extracts the raw `CFF ` table slice from a standalone `OTTO` OpenType font.
+fn extract_cff_table(bytes: &[u8]) -> Option<&[u8]> {
+    let header = bytes.get(..12)?;
+    if &header[..4] != b"OTTO" {
+        return None;
+    }
+    let table_count = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let records_end = 12usize.checked_add(table_count.checked_mul(16)?)?;
+    let records = bytes.get(12..records_end)?;
+    for record in records.as_chunks::<16>().0 {
+        if &record[..4] == b"CFF " {
+            let offset =
+                u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as usize;
+            let length =
+                u32::from_be_bytes([record[12], record[13], record[14], record[15]]) as usize;
+            let end = offset.checked_add(length)?;
+            return bytes.get(offset..end);
         }
-        _ => None,
     }
+    None
 }
 
-/// Builds a ToUnicode CMap stream body for the WinAnsi code range.
-fn build_tounicode_cmap() -> Vec<u8> {
-    let mut s = String::with_capacity(4096);
+/// Sanitizes a font name into a valid PDF Name token (ASCII, no whitespace or delimiters).
+fn sanitize_pdf_font_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b == b' ' {
+            out.push('-');
+        } else if (33..=126).contains(&b) && !b"()<>[]{}/%#".contains(&b) {
+            out.push(b as char);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Font");
+    }
+    out
+}
+
+/// Computes a deterministic 6-letter uppercase subset tag (`A..=Z`) per ISO 32000-1 §9.6.4.
+fn subset_tag(font_name: &str, remapper: &GlyphRemapper) -> [u8; 6] {
+    let mut h: u64 = fnv1a_64(font_name.as_bytes());
+    for gid in remapper.remapped_gids() {
+        for b in gid.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let mut tag = [b'A'; 6];
+    for slot in &mut tag {
+        *slot = b'A' + (h % 26) as u8;
+        h /= 26;
+    }
+    tag
+}
+
+/// Builds a per-font `/ToUnicode` CMap mapping `<new_gid_hex>` → `<utf16be_hex>`.
+///
+/// Handles both BMP code points and non-BMP UTF-16 surrogate pairs.
+fn build_font_tounicode_cmap(entries: &[(u16, char)]) -> Vec<u8> {
+    let mut s = String::with_capacity(320 + entries.len() * 16);
     s.push_str(
         "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
          /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
          /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
-         1 begincodespacerange\n<20> <FF>\nendcodespacerange\n",
+         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
     );
-    let entries: Vec<(u8, char)> = (0x20..=0xFFu32)
-        .filter_map(|c| winansi_to_char(c as u8).map(|ch| (c as u8, ch)))
-        .collect();
+    let mut utf16 = [0u16; 2];
     for chunk in entries.chunks(100) {
-        s.push_str(&format!("{} beginbfchar\n", chunk.len()));
-        for (code, ch) in chunk {
-            s.push_str(&format!("<{:02X}> <{:04X}>\n", code, *ch as u32));
+        let _ = writeln!(s, "{} beginbfchar", chunk.len());
+        for &(gid, ch) in chunk {
+            let units = ch.encode_utf16(&mut utf16);
+            let _ = write!(s, "<{gid:04X}> <");
+            for u in units {
+                let _ = write!(s, "{u:04X}");
+            }
+            s.push_str(">\n");
         }
         s.push_str("endbfchar\n");
     }
@@ -102,165 +163,20 @@ fn build_tounicode_cmap() -> Vec<u8> {
     s.into_bytes()
 }
 
-// ─── Internal types ─────────────────────────────────────────────────────────
-
-type PdfColor = (f64, f64, f64);
-
-enum PdfFontFormat<'a> {
-    TrueType,
-    OpenTypeCff(&'a [u8]),
-}
-
-/// Classify by SFNT signature and outline tables, not the file extension.
-fn pdf_font_format(bytes: &[u8]) -> ZplResult<PdfFontFormat<'_>> {
-    let invalid = || ZplError::FontError("Invalid SFNT font table directory".into());
-    let header = bytes.get(..12).ok_or_else(invalid)?;
-    let signature = &header[..4];
-    if !matches!(signature, b"\x00\x01\x00\x00" | b"true" | b"OTTO") {
-        return Err(ZplError::FontError(
-            "PDF embedding requires a standalone TrueType or OpenType/CFF font; collections and other formats are unsupported".into(),
-        ));
-    }
-
-    let table_count = u16::from_be_bytes([header[4], header[5]]) as usize;
-    let records = bytes.get(12..12 + table_count * 16).ok_or_else(invalid)?;
-    let mut has_glyf = false;
-    let mut has_loca = false;
-    let mut cff = None;
-    for record in records.as_chunks::<16>().0 {
-        let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as usize;
-        let length = u32::from_be_bytes([record[12], record[13], record[14], record[15]]) as usize;
-        let end = offset.checked_add(length).ok_or_else(invalid)?;
-        let table = bytes.get(offset..end).ok_or_else(invalid)?;
-        match &record[..4] {
-            b"glyf" => has_glyf = true,
-            b"loca" => has_loca = true,
-            b"CFF " => {
-                if cff.replace(table).is_some() {
-                    return Err(invalid());
-                }
-            }
-            b"CFF2" => {
-                return Err(ZplError::FontError(
-                    "CFF2 fonts are not supported by the native PDF backend".into(),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    match signature {
-        b"\x00\x01\x00\x00" | b"true" if has_glyf && has_loca && cff.is_none() => {
-            Ok(PdfFontFormat::TrueType)
-        }
-        b"OTTO" if !has_glyf && !has_loca => {
-            let cff = cff.ok_or_else(|| {
-                ZplError::FontError("OpenType font has no supported CFF outline table".into())
-            })?;
-            Ok(PdfFontFormat::OpenTypeCff(cff_font_name(cff)?))
-        }
-        _ => Err(ZplError::FontError(
-            "SFNT signature and outline tables do not identify a supported PDF font format".into(),
-        )),
-    }
-}
-
-/// OpenType CFF has one Name INDEX entry and one Top DICT INDEX entry.
-fn cff_single_index(data: &[u8]) -> ZplResult<(&[u8], &[u8])> {
-    let invalid = || ZplError::FontError("Invalid single-font CFF index".into());
-    let header = data.get(..3).ok_or_else(invalid)?;
-    if u16::from_be_bytes([header[0], header[1]]) != 1 {
-        return Err(invalid());
-    }
-    let off_size = header[2] as usize;
-    if !(1..=4).contains(&off_size) {
-        return Err(invalid());
-    }
-    let base = 3 + 2 * off_size;
-    let offsets = data.get(3..base).ok_or_else(invalid)?;
-    let read_offset = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .fold(0usize, |offset, byte| (offset << 8) | *byte as usize)
-    };
-    let first = read_offset(&offsets[..off_size]);
-    let last = read_offset(&offsets[off_size..]);
-    if first != 1 || last <= first {
-        return Err(invalid());
-    }
-    let end = base.checked_add(last - 1).ok_or_else(invalid)?;
-    let entry = data.get(base..end).ok_or_else(invalid)?;
-    let rest = data.get(end..).ok_or_else(invalid)?;
-    Ok((entry, rest))
-}
-
-/// Gate simple Type1 embedding on a named, non-CID CFF1 font. Skip DICT
-/// operands so an integer or real containing 12/30 is not mistaken for ROS.
-fn cff_font_name(cff: &[u8]) -> ZplResult<&[u8]> {
-    let invalid = || ZplError::FontError("Invalid CFF font header or Top DICT".into());
-    let header = cff.get(..4).ok_or_else(invalid)?;
-    if header[0] != 1 || header[1] != 0 || header[2] < 4 || !(1..=4).contains(&header[3]) {
-        return Err(invalid());
-    }
-    let data = cff.get(header[2] as usize..).ok_or_else(invalid)?;
-    let (name, rest) = cff_single_index(data)?;
-    if name.len() > 127
-        || name
-            .iter()
-            .any(|byte| !(33..=126).contains(byte) || b"()<>[]{}/%".contains(byte))
-    {
-        return Err(ZplError::FontError(
-            "Invalid CFF PostScript font name".into(),
-        ));
-    }
-    let (dict, _) = cff_single_index(rest)?;
-    let mut pos = 0;
-    while pos < dict.len() {
-        let byte = dict[pos];
-        pos += 1;
-        let extra = match byte {
-            28 => 2,
-            29 => 4,
-            30 => {
-                loop {
-                    let byte = *dict.get(pos).ok_or_else(invalid)?;
-                    pos += 1;
-                    if byte >> 4 == 0xF || byte & 0xF == 0xF {
-                        break;
-                    }
-                    if byte >> 4 == 0xD || byte & 0xF == 0xD {
-                        return Err(invalid());
-                    }
-                }
-                continue;
-            }
-            32..=246 => 0,
-            247..=254 => 1,
-            12 => {
-                let operator = *dict.get(pos).ok_or_else(invalid)?;
-                pos += 1;
-                if operator == 30 {
-                    return Err(ZplError::FontError(
-                        "CID-keyed CFF fonts require composite PDF fonts and are unsupported"
-                            .into(),
-                    ));
-                }
-                continue;
-            }
-            0..=11 | 13..=21 => 0,
-            _ => return Err(invalid()),
-        };
-        pos = pos
-            .checked_add(extra)
-            .filter(|&end| end <= dict.len())
-            .ok_or_else(invalid)?;
-    }
-    Ok(name)
+/// Tracks glyph usage for one resolved font across all pages in the PDF.
+struct FontUsage {
+    /// Numeric resource index emitted as `/F{resource_idx}` in content streams.
+    resource_idx: usize,
+    /// Representative ZPL identifier that resolved to this font entry.
+    lookup_char: char,
+    /// Remaps original font GIDs to contiguous subset GIDs (`.notdef` at GID 0).
+    remapper: GlyphRemapper,
+    /// Maps subset GID → Unicode scalar value for `/ToUnicode`.
+    gid_to_unicode: HashMap<u16, char>,
 }
 
 /// Collected image data to be embedded as a PDF XObject during [`PdfNativeBackend::finalize`].
 struct ImageXObject {
-    name: String,
     data: Vec<u8>,
     width: u32,
     height: u32,
@@ -294,9 +210,12 @@ pub struct PdfNativeBackend {
     uses_reverse_print: bool,
     font_manager: Option<Arc<FontManager>>,
     images: Vec<ImageXObject>,
-    image_counter: usize,
-    /// Tracks which font identifiers (e.g. 'A', 'B', '0') have been used during rendering.
-    used_fonts: HashSet<char>,
+    /// Deduplicates `^GF` and `^GIC` images by content hash across all pages.
+    image_dedup: HashMap<ImageDedupKey, usize>,
+    /// Tracks glyph usage per resolved font name across all pages.
+    used_fonts: HashMap<String, FontUsage>,
+    /// Deterministic insertion order of resolved font names.
+    font_order: Vec<String>,
     compression: Compression,
     /// Optional document title for the PDF Info dictionary.
     title: Option<String>,
@@ -326,8 +245,9 @@ impl PdfNativeBackend {
             uses_reverse_print: false,
             font_manager: None,
             images: Vec::new(),
-            image_counter: 0,
-            used_fonts: HashSet::new(),
+            image_dedup: HashMap::new(),
+            used_fonts: HashMap::new(),
+            font_order: Vec::new(),
             compression: Compression::default(),
             title: None,
         }
@@ -408,45 +328,108 @@ impl PdfNativeBackend {
     // emit thousands of `re` rectangles, and the per-operation allocations
     // dominated render time.
 
-    /// Write a number with up to 3 decimals, trimming trailing zeros.
-    fn put_num(buf: &mut Vec<u8>, v: f64) {
-        if v == v.trunc() && v.abs() < 1e12 {
-            let mut itoa = [0u8; 20];
-            let mut n = v as i64;
-            if n < 0 {
-                buf.push(b'-');
-                n = -n;
+    /// Write a `usize` in decimal without allocating.
+    #[inline]
+    fn put_usize(buf: &mut Vec<u8>, mut n: usize) {
+        let mut itoa = [0u8; 20];
+        let mut i = itoa.len();
+        loop {
+            i -= 1;
+            itoa[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
             }
-            let mut i = itoa.len();
-            loop {
-                i -= 1;
-                itoa[i] = b'0' + (n % 10) as u8;
-                n /= 10;
-                if n == 0 {
-                    break;
+        }
+        buf.extend_from_slice(&itoa[i..]);
+    }
+
+    /// Write an `i64` in decimal without allocating.
+    #[inline]
+    fn put_i64(buf: &mut Vec<u8>, mut n: i64) {
+        if n < 0 {
+            buf.push(b'-');
+            n = n.wrapping_neg();
+        }
+        Self::put_usize(buf, n as usize);
+    }
+
+    /// Write a `u16` as 4 uppercase hex digits without allocating.
+    #[inline]
+    fn put_hex_u16(buf: &mut Vec<u8>, v: u16) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        buf.push(HEX[((v >> 12) & 0xF) as usize]);
+        buf.push(HEX[((v >> 8) & 0xF) as usize]);
+        buf.push(HEX[((v >> 4) & 0xF) as usize]);
+        buf.push(HEX[(v & 0xF) as usize]);
+    }
+
+    /// Write a number with up to 3 decimals using zero-alloc fixed-point formatting,
+    /// trimming trailing zeros and any trailing decimal point.
+    fn put_num(buf: &mut Vec<u8>, v: f64) {
+        if !v.is_finite() {
+            buf.push(b'0');
+            return;
+        }
+        let scaled = (v * 1000.0).round();
+        if scaled.abs() >= 1e15 {
+            let s = format!("{v:.0}");
+            buf.extend_from_slice(s.as_bytes());
+            return;
+        }
+        let mut n = scaled as i64;
+        if n == 0 {
+            buf.push(b'0');
+            return;
+        }
+        if n < 0 {
+            buf.push(b'-');
+            n = -n;
+        }
+        let int_part = (n / 1000) as u64;
+        let frac_part = (n % 1000) as u32;
+
+        let mut itoa = [0u8; 20];
+        let mut i = itoa.len();
+        let mut q = int_part;
+        loop {
+            i -= 1;
+            itoa[i] = b'0' + (q % 10) as u8;
+            q /= 10;
+            if q == 0 {
+                break;
+            }
+        }
+        buf.extend_from_slice(&itoa[i..]);
+
+        if frac_part != 0 {
+            buf.push(b'.');
+            let d1 = (frac_part / 100) as u8;
+            let d2 = ((frac_part / 10) % 10) as u8;
+            let d3 = (frac_part % 10) as u8;
+            buf.push(b'0' + d1);
+            if d2 != 0 || d3 != 0 {
+                buf.push(b'0' + d2);
+                if d3 != 0 {
+                    buf.push(b'0' + d3);
                 }
             }
-            buf.extend_from_slice(&itoa[i..]);
-        } else {
-            let mut s = format!("{:.3}", v);
-            while s.ends_with('0') {
-                s.pop();
-            }
-            if s.ends_with('.') {
-                s.pop();
-            }
-            buf.extend_from_slice(s.as_bytes());
         }
     }
 
     /// Emit `n1 n2 ... op\n`.
-    fn emit_nums(&mut self, nums: &[f64], op: &str) {
+    fn emit_nums_to(buf: &mut Vec<u8>, nums: &[f64], op: &str) {
         for n in nums {
-            Self::put_num(&mut self.content, *n);
-            self.content.push(b' ');
+            Self::put_num(buf, *n);
+            buf.push(b' ');
         }
-        self.content.extend_from_slice(op.as_bytes());
-        self.content.push(b'\n');
+        buf.extend_from_slice(op.as_bytes());
+        buf.push(b'\n');
+    }
+
+    /// Emit `n1 n2 ... op\n`.
+    fn emit_nums(&mut self, nums: &[f64], op: &str) {
+        Self::emit_nums_to(&mut self.content, nums, op);
     }
 
     /// Emit a bare operator: `op\n`.
@@ -464,19 +447,22 @@ impl PdfNativeBackend {
         self.content.push(b'\n');
     }
 
-    /// Emit `(escaped) Tj\n` from text already validated and encoded as WinAnsi.
-    fn emit_tj(&mut self, text: &[u8]) {
-        self.content.push(b'(');
-        for &b in text {
-            match b {
-                b'(' | b')' | b'\\' => {
-                    self.content.push(b'\\');
-                    self.content.push(b);
-                }
-                _ => self.content.push(b),
-            }
+    /// Builds a PDF [`Stream`] compressing `data` directly with `self.compression`.
+    /// When `self.compression` is `Compression::none()` (level 0), stores bytes raw
+    /// without `/Filter` to avoid zlib header overhead.
+    fn make_stream(&self, mut dict: lopdf::Dictionary, data: &[u8]) -> ZplResult<Stream> {
+        if self.compression.level() == 0 {
+            return Ok(Stream::new(dict, data.to_vec()));
         }
-        self.content.extend_from_slice(b") Tj\n");
+        let mut encoder = ZlibEncoder::new(Vec::new(), self.compression);
+        encoder
+            .write_all(data)
+            .map_err(|e| ZplError::BackendError(e.to_string()))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| ZplError::BackendError(e.to_string()))?;
+        dict.set("Filter", "FlateDecode");
+        Ok(Stream::new(dict, compressed))
     }
 
     fn set_fill_color(&mut self, r: f64, g: f64, b: f64) {
@@ -585,7 +571,26 @@ impl PdfNativeBackend {
 
     // ── image embedding ────────────────────────────────────────────
 
-    /// Store raw RGB image data as a future XObject and emit the `cm` + `Do`
+    /// Deduplicate an image XObject by content hash and return its resource index.
+    fn register_image(&mut self, width: u32, height: u32, is_mask: bool, data: Vec<u8>) -> usize {
+        let key = image_dedup_key(width, height, is_mask, &data);
+        if let Some(&idx) = self.image_dedup.get(&key)
+            && self.images[idx].data == data
+        {
+            return idx;
+        }
+        let idx = self.images.len();
+        self.images.push(ImageXObject {
+            data,
+            width,
+            height,
+            is_mask,
+        });
+        self.image_dedup.entry(key).or_insert(idx);
+        idx
+    }
+
+    /// Store raw RGB image data as a deduplicated XObject and emit the `cm` + `Do`
     /// operators that place it on the page.
     fn embed_rgb_image(
         &mut self,
@@ -595,8 +600,7 @@ impl PdfNativeBackend {
         img_h: u32,
         rgb_data: Vec<u8>,
     ) {
-        let name = format!("Im{}", self.image_counter);
-        self.image_counter += 1;
+        let img_idx = self.register_image(img_w, img_h, false, rgb_data);
 
         let px = self.x_pt(x_dots);
         let py = self.y_pt_bottom(y_dots, img_h as f64);
@@ -605,19 +609,13 @@ impl PdfNativeBackend {
 
         self.save_state();
         self.emit_nums(&[pw, 0.0, 0.0, ph, px, py], "cm");
-        self.emit_name_op(&name, "Do");
+        self.content.extend_from_slice(b"/Im");
+        Self::put_usize(&mut self.content, img_idx);
+        self.content.extend_from_slice(b" Do\n");
         self.restore_state();
-
-        self.images.push(ImageXObject {
-            name,
-            data: rgb_data,
-            width: img_w,
-            height: img_h,
-            is_mask: false,
-        });
     }
 
-    /// Store 1-bit bitmap data as a future stencil-mask XObject and emit the
+    /// Store 1-bit bitmap data as a deduplicated stencil-mask XObject and emit the
     /// operators that paint it on the page. Set bits (ZPL black) are painted
     /// with the current fill colour; clear bits are transparent.
     fn embed_mask_image(
@@ -629,8 +627,7 @@ impl PdfNativeBackend {
         bits: Vec<u8>,
         reverse_print: bool,
     ) {
-        let name = format!("Im{}", self.image_counter);
-        self.image_counter += 1;
+        let img_idx = self.register_image(img_w, img_h, true, bits);
 
         let px = self.x_pt(x_dots);
         let py = self.y_pt_bottom(y_dots, img_h as f64);
@@ -644,16 +641,10 @@ impl PdfNativeBackend {
             self.set_fill_color(0.0, 0.0, 0.0);
         }
         self.emit_nums(&[pw, 0.0, 0.0, ph, px, py], "cm");
-        self.emit_name_op(&name, "Do");
+        self.content.extend_from_slice(b"/Im");
+        Self::put_usize(&mut self.content, img_idx);
+        self.content.extend_from_slice(b" Do\n");
         self.restore_state();
-
-        self.images.push(ImageXObject {
-            name,
-            data: bits,
-            width: img_w,
-            height: img_h,
-            is_mask: true,
-        });
     }
 
     // ── barcode orientation transforms ─────────────────────────────
@@ -1442,8 +1433,25 @@ impl ZplForgeBackend for PdfNativeBackend {
         self.height_pt = height * self.scale;
     }
 
-    fn setup_font_manager(&mut self, font_manager: &FontManager) {
-        self.font_manager = Some(Arc::new(font_manager.clone()));
+    fn setup_font_manager(&mut self, font_manager: Arc<FontManager>) {
+        self.font_manager = Some(font_manager);
+    }
+
+    fn reset(&mut self) {
+        self.width_dots = 0.0;
+        self.height_dots = 0.0;
+        self.width_pt = 0.0;
+        self.height_pt = 0.0;
+        self.resolution = 0.0;
+        self.scale = 0.0;
+        self.content.clear();
+        self.finished_pages.clear();
+        self.finished_page_reverse.clear();
+        self.uses_reverse_print = false;
+        self.images.clear();
+        self.image_dedup.clear();
+        self.used_fonts.clear();
+        self.font_order.clear();
     }
 
     fn new_page(&mut self) -> ZplResult<()> {
@@ -1473,38 +1481,67 @@ impl ZplForgeBackend for PdfNativeBackend {
 
         let text = crate::engine::font::normalize_font_text(font, text);
         let text = text.as_ref();
-
-        // Reject unsupported text before emitting q/BT, keeping the stream valid
-        // if the caller handles the error and continues drawing.
-        let encoded_text = text
-            .chars()
-            .map(|c| {
-                char_to_winansi(c).ok_or_else(|| {
-                    ZplError::FontError(format!(
-                        "Character U+{:04X} is not representable in PDF WinAnsi encoding",
-                        c as u32
-                    ))
-                })
-            })
-            .collect::<ZplResult<Vec<u8>>>()?;
         let (r, g, b) = Self::parse_hex_color_f64(&color)?;
 
-        let layout = {
-            let fm = self
-                .font_manager
-                .as_ref()
-                .ok_or_else(|| ZplError::FontError("Font manager not initialized".into()))?;
-            fm.text_layout(font, height, width)
-                .ok_or_else(|| ZplError::FontError(format!("Font not found: {}", font)))?
-                .1
-        };
+        let Self {
+            font_manager,
+            used_fonts,
+            font_order,
+            content,
+            scale,
+            height_pt,
+            uses_reverse_print,
+            ..
+        } = self;
 
-        self.used_fonts.insert(font);
+        let fm = font_manager
+            .as_ref()
+            .ok_or_else(|| ZplError::FontError("Font manager not initialized".into()))?;
+        let mut key_buf = [0u8; 4];
+        let key = font.encode_utf8(&mut key_buf);
+        let (actual_name, entry) = fm
+            .resolve_font_entry(key)
+            .ok_or_else(|| ZplError::FontError(format!("Font not found: {}", font)))?;
+
+        // Validate SFNT metadata before emitting q/BT so recovered errors keep
+        // the PDF content stream balanced.
+        let meta = entry.pdf_meta.ok_or_else(|| {
+            ZplError::FontError(format!(
+                "Font '{}' is not a supported standalone TrueType or OpenType/CFF font for PDF embedding",
+                actual_name
+            ))
+        })?;
+        let upem = meta.units_per_em as f64;
+        if !upem.is_finite() || upem <= 0.0 {
+            return Err(ZplError::FontError(
+                "Invalid font units-per-em value".into(),
+            ));
+        }
+
+        let (_, layout) = fm
+            .text_layout(font, height, width)
+            .ok_or_else(|| ZplError::FontError(format!("Font not found: {}", font)))?;
+
+        let usage = if let Some(existing) = used_fonts.get_mut(actual_name) {
+            existing
+        } else {
+            let resource_idx = font_order.len();
+            let owned = actual_name.to_string();
+            font_order.push(owned.clone());
+            used_fonts.entry(owned).or_insert_with(|| FontUsage {
+                resource_idx,
+                lookup_char: font,
+                remapper: GlyphRemapper::new(),
+                gid_to_unicode: HashMap::new(),
+            })
+        };
 
         // PDF text space: `Tf 1` + a Tm scale of `s` renders a glyph em of
         // `s` points, so the matrix carries the em sizes (not the ^A values).
-        let em_x_pt = self.d2pt(layout.em_x as f64);
-        let em_y_pt = self.d2pt(layout.em_y as f64);
+        let scale = *scale;
+        let height_pt = *height_pt;
+        let em_x_pt = layout.em_x as f64 * scale;
+        let em_y_pt = layout.em_y as f64 * scale;
         // Distance from the character-cell top to the baseline, in dots.
         let baseline_dots = layout.baseline as f64;
         let h_dots = layout.cell_h as f64;
@@ -1513,7 +1550,7 @@ impl ZplForgeBackend for PdfNativeBackend {
 
         // Text width anchors 'I'/'B' rotations.
         let tw_dots = if orientation == 'I' || orientation == 'B' {
-            self.get_text_width(text, font, height, width) as f64
+            fm.measure_text(font, height, width, text) as f64
         } else {
             0.0
         };
@@ -1526,52 +1563,75 @@ impl ZplForgeBackend for PdfNativeBackend {
                 -em_x_pt,
                 em_y_pt,
                 0.0,
-                self.x_pt(x + h_dots - baseline_dots),
-                self.height_pt - y * self.scale,
+                (x + h_dots - baseline_dots) * scale,
+                height_pt - y * scale,
             ],
             'I' => [
                 -em_x_pt,
                 0.0,
                 0.0,
                 -em_y_pt,
-                self.x_pt(x + tw_dots),
-                self.height_pt - (y + h_dots - baseline_dots) * self.scale,
+                (x + tw_dots) * scale,
+                height_pt - (y + h_dots - baseline_dots) * scale,
             ],
             'B' => [
                 0.0,
                 em_x_pt,
                 -em_y_pt,
                 0.0,
-                self.x_pt(x + baseline_dots),
-                self.height_pt - (y + tw_dots) * self.scale,
+                (x + baseline_dots) * scale,
+                height_pt - (y + tw_dots) * scale,
             ],
             _ => [
                 em_x_pt,
                 0.0,
                 0.0,
                 em_y_pt,
-                self.x_pt(x),
-                self.height_pt - (y + baseline_dots) * self.scale,
+                x * scale,
+                height_pt - (y + baseline_dots) * scale,
             ],
         };
 
-        self.save_state();
+        content.extend_from_slice(b"q\n");
         if reverse_print {
             // White glyph fills under /BM /Difference invert every covered pixel
             // including ascenders/descenders, matching PNG alpha-blended XOR.
-            self.begin_reverse_print();
+            *uses_reverse_print = true;
+            content.extend_from_slice(b"/GS_Diff gs\n");
+            Self::emit_nums_to(content, &[1.0, 1.0, 1.0], "rg");
         } else {
-            self.set_fill_color(r, g, b);
+            Self::emit_nums_to(content, &[r, g, b], "rg");
         }
 
-        self.emit_op("BT");
-        self.emit_nums(&tm, "Tm");
-        let font_resource_name = format!("F_{}", font);
-        self.emit_name_op(&format!("{} 1", font_resource_name), "Tf");
-        self.emit_tj(&encoded_text);
-        self.emit_op("ET");
-        self.restore_state();
+        content.extend_from_slice(b"BT\n");
+        Self::emit_nums_to(content, &tm, "Tm");
+        content.extend_from_slice(b"/F");
+        Self::put_usize(content, usage.resource_idx);
+        content.extend_from_slice(b" 1 Tf\n[<");
 
+        let mut prev_old: Option<ab_glyph::GlyphId> = None;
+        for ch in text.chars() {
+            let old_gid = entry.font.glyph_id(ch);
+            let new_gid = usage.remapper.remap(old_gid.0);
+            if old_gid.0 != 0 {
+                usage.gid_to_unicode.entry(new_gid).or_insert(ch);
+            }
+            if let Some(prev) = prev_old {
+                let kern = entry.font.kern_unscaled(prev, old_gid);
+                // PDF TJ numbers are in thousandths of text space and subtracted
+                // from the horizontal coordinate (positive tightens, negative loosens).
+                let tj_adj = (-kern as f64 * 1000.0 / upem).round() as i64;
+                if tj_adj != 0 {
+                    content.extend_from_slice(b"> ");
+                    Self::put_i64(content, tj_adj);
+                    content.extend_from_slice(b" <");
+                }
+            }
+            Self::put_hex_u16(content, new_gid);
+            prev_old = Some(old_gid);
+        }
+
+        content.extend_from_slice(b">] TJ\nET\nQ\n");
         Ok(())
     }
 
@@ -2448,132 +2508,161 @@ impl ZplForgeBackend for PdfNativeBackend {
                 "PDF page dimensions are outside the supported numeric range".into(),
             ));
         }
-        let mut doc = Document::with_version("1.6");
+        let mut doc = Document::with_version("1.4");
         let pages_id = doc.new_object_id();
 
-        // ── embed fonts ────────────────────────────────────────────
-        //
-        // Font objects are built manually instead of using `lopdf::Document::
-        // add_font`, which omits /Widths and /ToUnicode and stores descriptor
-        // metrics in raw font units. Here every metric is normalized to the
-        // 1000/em glyph space and a ToUnicode CMap makes text extraction
-        // (copy/paste, search) work for the full WinAnsi range.
-        let default_font_bytes: &[u8] = include_bytes!("../assets/IosevkaTermSlab-Regular.ttf");
+        // ── embed subsetted Type0/CIDFont fonts (Identity-H) ───────
         let mut font_dict = lopdf::Dictionary::new();
-        // Dedup: multiple ZPL identifiers often map to the same font.
-        let mut embedded_fonts: HashMap<String, lopdf::ObjectId> = HashMap::new();
-        let tounicode_id = doc.add_object(Stream::new(dictionary! {}, build_tounicode_cmap()));
-
-        for &font_char in &self.used_fonts {
-            let resource_name = format!("F_{}", font_char);
-
-            let actual_name = self
+        if !self.font_order.is_empty() {
+            let fm = self
                 .font_manager
                 .as_ref()
-                .and_then(|fm| fm.resolve_font_name(font_char).map(|s| s.to_string()))
-                .unwrap_or_else(|| "Iosevka Term Slab".to_string());
+                .ok_or_else(|| ZplError::FontError("Font manager not initialized".into()))?;
 
-            if let Some(font_id) = embedded_fonts.get(&actual_name) {
-                font_dict.set(resource_name.as_str(), *font_id);
-                continue;
-            }
-
-            let raw_bytes = self
-                .font_manager
-                .as_ref()
-                .and_then(|fm| fm.resolve_font_bytes(font_char))
-                .unwrap_or(default_font_bytes);
-
-            let (font_subtype, font_file_key, font_name, stream_dict) =
-                match pdf_font_format(raw_bytes)? {
-                    PdfFontFormat::TrueType => (
-                        "TrueType",
-                        "FontFile2",
-                        actual_name.as_bytes(),
-                        dictionary! { "Length1" => raw_bytes.len() as i64 },
-                    ),
-                    PdfFontFormat::OpenTypeCff(name) => (
-                        "Type1",
-                        "FontFile3",
-                        name,
-                        dictionary! { "Subtype" => "OpenType" },
-                    ),
+            for font_name in &self.font_order {
+                let Some(usage) = self.used_fonts.get(font_name) else {
+                    continue;
                 };
-            let face = FontArc::try_from_vec(raw_bytes.to_vec())
-                .map_err(|e| ZplError::FontError(format!("Invalid font data: {}", e)))?;
-            let upem = face
-                .units_per_em()
-                .ok_or_else(|| ZplError::FontError("Font has no units-per-em value".into()))?
-                as f64;
-            if !upem.is_finite() || upem <= 0.0 {
-                return Err(ZplError::FontError(
-                    "Invalid font units-per-em value".into(),
-                ));
+                let mut key_buf = [0u8; 4];
+                let key = usage.lookup_char.encode_utf8(&mut key_buf);
+                let (_, entry) = fm.resolve_font_entry(key).ok_or_else(|| {
+                    ZplError::FontError(format!("Font not found: {}", usage.lookup_char))
+                })?;
+                let meta = entry.pdf_meta.ok_or_else(|| {
+                    ZplError::FontError(format!(
+                        "Font '{}' is not a supported standalone TrueType or OpenType/CFF font for PDF embedding",
+                        font_name
+                    ))
+                })?;
+
+                let upem = meta.units_per_em as f64;
+                if !upem.is_finite() || upem <= 0.0 {
+                    return Err(ZplError::FontError(
+                        "Invalid font units-per-em value".into(),
+                    ));
+                }
+                let to_glyph_space = |v: f64| (v * 1000.0 / upem).round() as i64;
+
+                let subset_bytes =
+                    subsetter::subset(&entry.bytes, 0, &usage.remapper).map_err(|e| {
+                        ZplError::FontError(format!("Failed to subset font '{font_name}': {e:?}"))
+                    })?;
+
+                let (cid_subtype, font_file_key, stream_dict, raw_font_bytes) = if meta.is_cff {
+                    if let Some(cff_slice) = extract_cff_table(&subset_bytes) {
+                        (
+                            "CIDFontType0",
+                            "FontFile3",
+                            dictionary! { "Subtype" => "CIDFontType0C" },
+                            cff_slice,
+                        )
+                    } else {
+                        doc.version = "1.6".to_string();
+                        (
+                            "CIDFontType0",
+                            "FontFile3",
+                            dictionary! { "Subtype" => "OpenType" },
+                            subset_bytes.as_slice(),
+                        )
+                    }
+                } else {
+                    (
+                        "CIDFontType2",
+                        "FontFile2",
+                        dictionary! { "Length1" => subset_bytes.len() as i64 },
+                        subset_bytes.as_slice(),
+                    )
+                };
+
+                let font_stream = self.make_stream(stream_dict, raw_font_bytes)?;
+                let font_file_id = doc.add_object(font_stream);
+
+                let sanitized = sanitize_pdf_font_name(font_name);
+                let tag = subset_tag(&sanitized, &usage.remapper);
+                let mut base_font_name = Vec::with_capacity(7 + sanitized.len());
+                base_font_name.extend_from_slice(&tag);
+                base_font_name.push(b'+');
+                base_font_name.extend_from_slice(sanitized.as_bytes());
+
+                let mut widths: Vec<Object> =
+                    Vec::with_capacity(usage.remapper.num_gids() as usize);
+                for old_gid in usage.remapper.remapped_gids() {
+                    let adv = entry.font.h_advance_unscaled(ab_glyph::GlyphId(old_gid));
+                    let w = if adv.is_finite() {
+                        to_glyph_space(adv as f64)
+                    } else {
+                        0
+                    };
+                    widths.push(w.into());
+                }
+                let w_array: Vec<Object> = vec![0_i64.into(), Object::Array(widths)];
+
+                let mut descriptor = dictionary! {
+                    "Type" => "FontDescriptor",
+                    "FontName" => Object::Name(base_font_name.clone()),
+                    "Flags" => meta.flags as i64,
+                    "FontBBox" => vec![
+                        to_glyph_space(meta.bbox[0] as f64).into(),
+                        to_glyph_space(meta.bbox[1] as f64).into(),
+                        to_glyph_space(meta.bbox[2] as f64).into(),
+                        to_glyph_space(meta.bbox[3] as f64).into(),
+                    ],
+                    "ItalicAngle" => meta.italic_angle,
+                    "Ascent" => to_glyph_space(meta.ascent as f64),
+                    "Descent" => to_glyph_space(meta.descent as f64),
+                    "CapHeight" => to_glyph_space(meta.cap_height as f64),
+                    "StemV" => meta.stem_v as i64,
+                };
+                descriptor.set(font_file_key, font_file_id);
+                let descriptor_id = doc.add_object(descriptor);
+
+                let mut cid_font = dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => cid_subtype,
+                    "BaseFont" => Object::Name(base_font_name.clone()),
+                    "CIDSystemInfo" => dictionary! {
+                        "Registry" => Object::string_literal("Adobe"),
+                        "Ordering" => Object::string_literal("Identity"),
+                        "Supplement" => 0_i64,
+                    },
+                    "FontDescriptor" => descriptor_id,
+                    "DW" => 1000_i64,
+                    "W" => w_array,
+                };
+                if !meta.is_cff {
+                    cid_font.set("CIDToGIDMap", "Identity");
+                }
+                let cid_font_id = doc.add_object(cid_font);
+
+                let mut type0 = dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type0",
+                    "BaseFont" => Object::Name(base_font_name),
+                    "Encoding" => "Identity-H",
+                    "DescendantFonts" => vec![cid_font_id.into()],
+                };
+                if !usage.gid_to_unicode.is_empty() {
+                    let mut entries: Vec<(u16, char)> = usage
+                        .gid_to_unicode
+                        .iter()
+                        .map(|(&gid, &ch)| (gid, ch))
+                        .collect();
+                    entries.sort_unstable_by_key(|&(gid, _)| gid);
+                    let cmap_bytes = build_font_tounicode_cmap(&entries);
+                    let cmap_stream = self.make_stream(dictionary! {}, &cmap_bytes)?;
+                    let tounicode_id = doc.add_object(cmap_stream);
+                    type0.set("ToUnicode", tounicode_id);
+                }
+
+                let font_id = doc.add_object(type0);
+                let res_name = format!("F{}", usage.resource_idx);
+                font_dict.set(res_name.as_str(), font_id);
             }
-            let to_glyph_space = |v: f64| (v * 1000.0 / upem).round() as i64;
-
-            // /Widths for the WinAnsi code range 32..=255.
-            let widths: Vec<Object> = (0x20..=0xFFu32)
-                .map(|code| {
-                    let w = winansi_to_char(code as u8)
-                        .map(|ch| to_glyph_space(face.h_advance_unscaled(face.glyph_id(ch)) as f64))
-                        .unwrap_or(0);
-                    w.into()
-                })
-                .collect();
-
-            // Bounding box and style metrics via ttf-parser (lopdf::FontData).
-            let fd = FontData::new(raw_bytes, actual_name.clone());
-
-            let font_stream = Stream::new(stream_dict, raw_bytes.to_vec());
-            let font_file_id = doc.add_object(font_stream);
-
-            let mut descriptor = dictionary! {
-                "Type" => "FontDescriptor",
-                "FontName" => Object::Name(font_name.to_vec()),
-                "Flags" => 32_i64,
-                "FontBBox" => vec![
-                    to_glyph_space(fd.font_bbox.0 as f64).into(),
-                    to_glyph_space(fd.font_bbox.1 as f64).into(),
-                    to_glyph_space(fd.font_bbox.2 as f64).into(),
-                    to_glyph_space(fd.font_bbox.3 as f64).into(),
-                ],
-                "ItalicAngle" => fd.italic_angle,
-                "Ascent" => to_glyph_space(fd.ascent as f64),
-                "Descent" => to_glyph_space(fd.descent as f64),
-                "CapHeight" => to_glyph_space(fd.cap_height as f64),
-                "StemV" => 80_i64,
-            };
-            descriptor.set(font_file_key, font_file_id);
-            let descriptor_id = doc.add_object(descriptor);
-
-            let font_id = doc.add_object(dictionary! {
-                "Type" => "Font",
-                "Subtype" => font_subtype,
-                "BaseFont" => Object::Name(font_name.to_vec()),
-                "FirstChar" => 32_i64,
-                "LastChar" => 255_i64,
-                "Widths" => widths,
-                "FontDescriptor" => descriptor_id,
-                "Encoding" => "WinAnsiEncoding",
-                "ToUnicode" => tounicode_id,
-            });
-
-            font_dict.set(resource_name.as_str(), font_id);
-            embedded_fonts.insert(actual_name, font_id);
         }
 
         // ── XObject images ─────────────────────────────────────────
         let mut xobject_dict = lopdf::Dictionary::new();
-        for img in &self.images {
-            let mut encoder = ZlibEncoder::new(Vec::new(), self.compression);
-            encoder
-                .write_all(&img.data)
-                .map_err(|e| ZplError::BackendError(e.to_string()))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| ZplError::BackendError(e.to_string()))?;
-
+        for (idx, img) in self.images.iter().enumerate() {
             let dict = if img.is_mask {
                 // Stencil mask: sample 1 paints with the current fill colour
                 // (Decode [1 0]), sample 0 leaves the page untouched.
@@ -2585,7 +2674,6 @@ impl ZplForgeBackend for PdfNativeBackend {
                     "ImageMask" => true,
                     "BitsPerComponent" => 1,
                     "Decode" => vec![1.into(), 0.into()],
-                    "Filter" => "FlateDecode",
                 }
             } else {
                 dictionary! {
@@ -2595,20 +2683,16 @@ impl ZplForgeBackend for PdfNativeBackend {
                     "Height" => img.height as i64,
                     "ColorSpace" => "DeviceRGB",
                     "BitsPerComponent" => 8,
-                    "Filter" => "FlateDecode",
                 }
             };
-            let img_stream = Stream::new(dict, compressed);
+            let img_stream = self.make_stream(dict, &img.data)?;
             let img_id = doc.add_object(img_stream);
-            xobject_dict.set(img.name.as_str(), img_id);
+            let name = format!("Im{idx}");
+            xobject_dict.set(name.as_str(), img_id);
         }
 
         // ── resources ──────────────────────────────────────────────
-        let mut page_contents = std::mem::take(&mut self.finished_pages);
-        page_contents.push(std::mem::take(&mut self.content));
-        let mut page_reverse = std::mem::take(&mut self.finished_page_reverse);
-        page_reverse.push(std::mem::replace(&mut self.uses_reverse_print, false));
-        let any_reverse = page_reverse.iter().any(|&v| v);
+        let any_reverse = self.uses_reverse_print || self.finished_page_reverse.iter().any(|&v| v);
 
         let mut resources = dictionary! {
             "Font" => lopdf::Object::Dictionary(font_dict),
@@ -2626,9 +2710,18 @@ impl ZplForgeBackend for PdfNativeBackend {
         let resources_id = doc.add_object(resources);
 
         // ── pages (one content stream each, shared resources) ──────
-        let mut kids: Vec<Object> = Vec::with_capacity(page_contents.len());
-        for (mut content_bytes, is_reverse) in page_contents.into_iter().zip(page_reverse) {
-            if is_reverse {
+        let total_pages = self.finished_pages.len() + 1;
+        let mut kids: Vec<Object> = Vec::with_capacity(total_pages);
+        for i in 0..total_pages {
+            let (content_bytes, is_reverse) = if i < self.finished_pages.len() {
+                (
+                    self.finished_pages[i].as_slice(),
+                    self.finished_page_reverse[i],
+                )
+            } else {
+                (self.content.as_slice(), self.uses_reverse_print)
+            };
+            let content_stream = if is_reverse {
                 // Guarantee an opaque white DeviceRGB backdrop inside the page
                 // transparency group so `/BM /Difference` inverts white to black
                 // consistently across viewers and RIPs.
@@ -2638,10 +2731,12 @@ impl ZplForgeBackend for PdfNativeBackend {
                 white_bg.push(b' ');
                 Self::put_num(&mut white_bg, self.height_pt);
                 white_bg.extend_from_slice(b" re\nf\nQ\n");
-                white_bg.extend_from_slice(&content_bytes);
-                content_bytes = white_bg;
-            }
-            let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+                white_bg.extend_from_slice(content_bytes);
+                self.make_stream(dictionary! {}, &white_bg)?
+            } else {
+                self.make_stream(dictionary! {}, content_bytes)?
+            };
+            let content_id = doc.add_object(content_stream);
             let mut page_dict = dictionary! {
                 "Type" => "Page",
                 "Parent" => pages_id,
@@ -2695,7 +2790,15 @@ impl ZplForgeBackend for PdfNativeBackend {
         let info_id = doc.add_object(Object::Dictionary(info));
         doc.trailer.set("Info", info_id);
 
-        doc.compress();
+        // Clear per-document buffers while retaining allocated capacities for reuse.
+        self.content.clear();
+        self.finished_pages.clear();
+        self.finished_page_reverse.clear();
+        self.uses_reverse_print = false;
+        self.images.clear();
+        self.image_dedup.clear();
+        self.used_fonts.clear();
+        self.font_order.clear();
 
         // ── serialize ──────────────────────────────────────────────
         let mut buf = std::io::BufWriter::new(Vec::new());
@@ -2713,7 +2816,7 @@ mod tests {
     fn new_pdf(w: u32, h: u32) -> PdfNativeBackend {
         let mut backend = PdfNativeBackend::new().with_compression(Compression::none());
         backend.setup_page(w as f64, h as f64, 0.0);
-        backend.setup_font_manager(&FontManager::default());
+        backend.setup_font_manager(FontManager::shared_default());
         backend
     }
 
@@ -3021,8 +3124,8 @@ mod tests {
         )
         .unwrap();
         let s = String::from_utf8_lossy(&b.content);
-        // Should emit 3 split HRI Tj operators (left guard, left group, right group).
-        assert_eq!(s.matches(" Tj\n").count(), 3);
+        // Should emit 3 split HRI TJ operators (left guard, left group, right group).
+        assert_eq!(s.matches(" TJ\n").count(), 3);
         // Guard bars must be taller than normal bars (60 dots + 10 dot guard ext = 70 dots).
         let heights: Vec<f64> = s
             .lines()
@@ -3033,5 +3136,443 @@ mod tests {
         let max_h = heights.iter().copied().fold(0.0_f64, f64::max);
         assert!((min_h - b.d2pt(60.0)).abs() < 0.05);
         assert!((max_h - b.d2pt(70.0)).abs() < 0.05);
+    }
+
+    fn font_dict_for(doc: &Document) -> &lopdf::Dictionary {
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        let res_id = page.get(b"Resources").unwrap().as_reference().unwrap();
+        let res = doc.get_dictionary(res_id).unwrap();
+        res.get(b"Font").unwrap().as_dict().unwrap()
+    }
+
+    fn xobject_dict_for(doc: &Document) -> &lopdf::Dictionary {
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        let res_id = page.get(b"Resources").unwrap().as_reference().unwrap();
+        let res = doc.get_dictionary(res_id).unwrap();
+        res.get(b"XObject").unwrap().as_dict().unwrap()
+    }
+
+    fn assert_valid_subset_tag(name: &[u8]) {
+        assert!(
+            name.len() > 7,
+            "BaseFont too short: {:?}",
+            String::from_utf8_lossy(name)
+        );
+        assert_eq!(
+            name[6],
+            b'+',
+            "missing '+' after subset tag: {:?}",
+            String::from_utf8_lossy(name)
+        );
+        assert!(
+            name[..6].iter().all(|b| b.is_ascii_uppercase()),
+            "subset tag must be 6 uppercase ASCII letters: {:?}",
+            String::from_utf8_lossy(name)
+        );
+    }
+
+    fn assert_type0_font_structure(
+        doc: &Document,
+        font_id: lopdf::ObjectId,
+        expect_cff: bool,
+        expect_compressed: bool,
+    ) {
+        let type0 = doc.get_dictionary(font_id).unwrap();
+        assert_eq!(type0.get(b"Type").unwrap().as_name().unwrap(), b"Font");
+        assert_eq!(type0.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
+        assert_eq!(
+            type0.get(b"Encoding").unwrap().as_name().unwrap(),
+            b"Identity-H"
+        );
+        assert_valid_subset_tag(type0.get(b"BaseFont").unwrap().as_name().unwrap());
+
+        // /ToUnicode stream must exist and be valid CMap
+        let tu_id = type0.get(b"ToUnicode").unwrap().as_reference().unwrap();
+        let tu_stream = doc.get_object(tu_id).unwrap().as_stream().unwrap();
+        if expect_compressed {
+            assert_eq!(
+                tu_stream.dict.get(b"Filter").unwrap().as_name().unwrap(),
+                b"FlateDecode"
+            );
+        }
+        let tu_text = String::from_utf8(tu_stream.decompressed_content().unwrap()).unwrap();
+        assert!(tu_text.contains("begincodespacerange"));
+        assert!(tu_text.contains("beginbfchar"));
+        assert!(tu_text.contains("endcmap"));
+
+        // Descendant CIDFont
+        let desc_arr = type0.get(b"DescendantFonts").unwrap().as_array().unwrap();
+        assert_eq!(desc_arr.len(), 1);
+        let cid_id = desc_arr[0].as_reference().unwrap();
+        let cid = doc.get_dictionary(cid_id).unwrap();
+        assert_eq!(cid.get(b"Type").unwrap().as_name().unwrap(), b"Font");
+        assert_valid_subset_tag(cid.get(b"BaseFont").unwrap().as_name().unwrap());
+
+        // /W array must exist
+        let w = cid.get(b"W").unwrap().as_array().unwrap();
+        assert!(!w.is_empty());
+
+        let fd_id = cid.get(b"FontDescriptor").unwrap().as_reference().unwrap();
+        let fd = doc.get_dictionary(fd_id).unwrap();
+        assert_eq!(
+            fd.get(b"Type").unwrap().as_name().unwrap(),
+            b"FontDescriptor"
+        );
+
+        if expect_cff {
+            assert_eq!(
+                cid.get(b"Subtype").unwrap().as_name().unwrap(),
+                b"CIDFontType0"
+            );
+            assert!(cid.get(b"CIDToGIDMap").is_err());
+            let ff3_id = fd.get(b"FontFile3").unwrap().as_reference().unwrap();
+            let ff3 = doc.get_object(ff3_id).unwrap().as_stream().unwrap();
+            let subtype = ff3.dict.get(b"Subtype").unwrap().as_name().unwrap();
+            assert_eq!(
+                subtype,
+                b"CIDFontType0C",
+                "expected extracted bare CFF table (CIDFontType0C), got: {:?}",
+                String::from_utf8_lossy(subtype)
+            );
+            if expect_compressed {
+                assert_eq!(
+                    ff3.dict.get(b"Filter").unwrap().as_name().unwrap(),
+                    b"FlateDecode"
+                );
+            }
+            assert!(!ff3.decompressed_content().unwrap().is_empty());
+        } else {
+            assert_eq!(
+                cid.get(b"Subtype").unwrap().as_name().unwrap(),
+                b"CIDFontType2"
+            );
+            assert_eq!(
+                cid.get(b"CIDToGIDMap").unwrap().as_name().unwrap(),
+                b"Identity"
+            );
+            let ff2_id = fd.get(b"FontFile2").unwrap().as_reference().unwrap();
+            let ff2 = doc.get_object(ff2_id).unwrap().as_stream().unwrap();
+            let length1 = ff2.dict.get(b"Length1").unwrap().as_i64().unwrap();
+            if expect_compressed {
+                assert_eq!(
+                    ff2.dict.get(b"Filter").unwrap().as_name().unwrap(),
+                    b"FlateDecode"
+                );
+            }
+            let raw = ff2.decompressed_content().unwrap();
+            assert_eq!(raw.len() as i64, length1);
+        }
+    }
+
+    #[test]
+    fn type0_subsetting_all_embedded_fonts_and_size_reduction() {
+        let cases = [
+            ('0', true, "Hello World 123"), // TeXGyreHerosCn-Bold.otf (133 KB CFF)
+            ('A', false, "Hello World 123"), // IosevkaTermSlab-Regular.ttf (64 KB TTF)
+            ('E', true, "0123456789 ABC"),  // OCRB.otf (25 KB CFF)
+            ('H', false, "0123456789 ABC"), // OCRA.ttf (24 KB TTF)
+        ];
+        for (font_char, is_cff, sample) in cases {
+            let mut b = PdfNativeBackend::new();
+            b.setup_page(812.0, 1218.0, 203.0);
+            b.setup_font_manager(FontManager::shared_default());
+            b.draw_text(20, 20, font_char, Some(40), None, 'N', sample, false, None)
+                .unwrap();
+            let pdf = b.finalize().unwrap();
+            let doc = Document::load_mem(&pdf).unwrap();
+            let fonts = font_dict_for(&doc);
+            assert_eq!(fonts.len(), 1);
+            let font_id = fonts.get(b"F0").unwrap().as_reference().unwrap();
+            assert_type0_font_structure(&doc, font_id, is_cff, true);
+
+            if font_char == '0' {
+                eprintln!(
+                    "[subset] font 0 (TeXGyreHerosCn-Bold.otf) PDF size = {} bytes",
+                    pdf.len()
+                );
+                assert!(
+                    pdf.len() < 25_000,
+                    "expected subsetted font 0 PDF < 25 KB, got {} bytes",
+                    pdf.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_lato_font_subsets_dramatically() {
+        let lato_path = format!("{}/examples/fonts/Lato.ttf", env!("CARGO_MANIFEST_DIR"));
+        let lato_bytes = std::fs::read(lato_path).unwrap();
+        let raw_len = lato_bytes.len();
+
+        let mut fm = FontManager::default();
+        fm.register_font_bytes("Lato", lato_bytes, '0', '0')
+            .unwrap();
+
+        let mut b = PdfNativeBackend::new();
+        b.setup_page(812.0, 1218.0, 203.0);
+        b.setup_font_manager(Arc::new(fm));
+        b.draw_text(
+            20,
+            20,
+            '0',
+            Some(40),
+            None,
+            'N',
+            "Shipping Label #42",
+            false,
+            None,
+        )
+        .unwrap();
+        let pdf = b.finalize().unwrap();
+        eprintln!(
+            "[subset] custom Lato.ttf (raw {} B) PDF size = {} bytes",
+            raw_len,
+            pdf.len()
+        );
+        assert!(
+            pdf.len() < 25_000,
+            "expected subsetted Lato PDF < 25 KB, got {} bytes",
+            pdf.len()
+        );
+        let doc = Document::load_mem(&pdf).unwrap();
+        let font_id = font_dict_for(&doc)
+            .get(b"F0")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        assert_type0_font_structure(&doc, font_id, false, true);
+    }
+
+    #[test]
+    fn unicode_non_winansi_and_surrogate_tounicode() {
+        let mut b = PdfNativeBackend::new();
+        b.setup_page(400.0, 200.0, 203.0);
+        b.setup_font_manager(FontManager::shared_default());
+        b.draw_text(10, 20, '0', Some(30), None, 'N', "€ŁΩÑ", false, None)
+            .unwrap();
+        let pdf = b.finalize().unwrap();
+        let doc = Document::load_mem(&pdf).unwrap();
+        let font_id = font_dict_for(&doc)
+            .get(b"F0")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let type0 = doc.get_dictionary(font_id).unwrap();
+        let tu_id = type0.get(b"ToUnicode").unwrap().as_reference().unwrap();
+        let tu_text = String::from_utf8(
+            doc.get_object(tu_id)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .decompressed_content()
+                .unwrap(),
+        )
+        .unwrap();
+        // Verify each Unicode code point appears in the ToUnicode CMap
+        for ch in ['€', 'Ł', 'Ω', 'Ñ'] {
+            let needle = format!("<{:04X}>", ch as u32);
+            assert!(
+                tu_text.contains(&needle),
+                "missing {needle} in ToUnicode:\n{tu_text}"
+            );
+        }
+
+        // Non-BMP surrogate pair formatting check (U+1F600 -> D83DDE00)
+        let cmap = String::from_utf8(build_font_tounicode_cmap(&[(1, '😀')])).unwrap();
+        assert!(
+            cmap.contains("<0001> <D83DDE00>"),
+            "unexpected surrogate CMap:\n{cmap}"
+        );
+    }
+
+    #[test]
+    fn kerned_tj_emits_adjustments_for_kern_pairs() {
+        // Ubuntu.ttf includes a legacy `kern` table read by ab_glyph::Font::kern_unscaled.
+        let ubuntu_path = format!("{}/examples/fonts/Ubuntu.ttf", env!("CARGO_MANIFEST_DIR"));
+        let ubuntu_bytes = std::fs::read(ubuntu_path).unwrap();
+        let mut fm = FontManager::default();
+        fm.register_font_bytes("Ubuntu", ubuntu_bytes, '0', '0')
+            .unwrap();
+
+        let mut b = PdfNativeBackend::new().with_compression(Compression::none());
+        b.setup_page(400.0, 200.0, 203.0);
+        b.setup_font_manager(Arc::new(fm));
+        b.draw_text(10, 20, '0', Some(40), None, 'N', "AVToWa", false, None)
+            .unwrap();
+        let s = String::from_utf8_lossy(&b.content);
+        assert!(
+            s.contains("[<") && s.contains(">] TJ\n"),
+            "expected TJ array:\n{s}"
+        );
+        // At least one kerning adjustment number must appear between hex runs.
+        assert!(
+            s.contains("> ") && s.contains(" <"),
+            "expected kern adjustment in TJ:\n{s}"
+        );
+    }
+
+    #[test]
+    fn no_text_pdf_skips_tounicode_and_fonts() {
+        let mut b = PdfNativeBackend::new();
+        b.setup_page(200.0, 200.0, 203.0);
+        b.setup_font_manager(FontManager::shared_default());
+        b.draw_graphic_box(10, 10, 80, 40, 2, 'B', None, 0, false)
+            .unwrap();
+        let pdf = b.finalize().unwrap();
+        let doc = Document::load_mem(&pdf).unwrap();
+        assert!(font_dict_for(&doc).is_empty());
+        for obj in doc.objects.values() {
+            if let Ok(dict) = obj.as_dict() {
+                assert!(dict.get(b"ToUnicode").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn multipage_image_xobject_deduplication() {
+        let mut b = PdfNativeBackend::new();
+        b.setup_page(200.0, 200.0, 203.0);
+        b.setup_font_manager(FontManager::shared_default());
+        let logo: Vec<u8> = vec![0xAA, 0x55, 0xFF, 0x00];
+        let alt_logo: Vec<u8> = vec![0x55, 0xAA, 0x00, 0xFF];
+        for page in 0..10 {
+            if page > 0 {
+                b.new_page().unwrap();
+            }
+            b.draw_graphic_field(10, 10, 16, 2, &logo, false).unwrap();
+            b.draw_graphic_field(10, 30, 16, 2, &logo, false).unwrap();
+            if page == 5 {
+                b.draw_graphic_field(10, 50, 16, 2, &alt_logo, false)
+                    .unwrap();
+            }
+        }
+        let pdf = b.finalize().unwrap();
+        let doc = Document::load_mem(&pdf).unwrap();
+        assert_eq!(doc.get_pages().len(), 10);
+        // Only 2 distinct Image XObjects despite 21 placements across 10 pages.
+        assert_eq!(xobject_dict_for(&doc).len(), 2);
+    }
+
+    #[test]
+    fn compression_level_controls_flate_filter() {
+        let mut raw = new_pdf(200, 200);
+        raw.draw_text(10, 20, '0', Some(24), None, 'N', "RAW", false, None)
+            .unwrap();
+        let raw_pdf = raw.finalize().unwrap();
+        let raw_doc = Document::load_mem(&raw_pdf).unwrap();
+        let page_id = *raw_doc.get_pages().values().next().unwrap();
+        let c_id = raw_doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Contents")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        assert!(
+            raw_doc
+                .get_object(c_id)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .dict
+                .get(b"Filter")
+                .is_err()
+        );
+
+        let mut comp = PdfNativeBackend::new().with_compression(Compression::default());
+        comp.setup_page(200.0, 200.0, 203.0);
+        comp.setup_font_manager(FontManager::shared_default());
+        comp.draw_text(10, 20, '0', Some(24), None, 'N', "ZIP", false, None)
+            .unwrap();
+        let comp_pdf = comp.finalize().unwrap();
+        let comp_doc = Document::load_mem(&comp_pdf).unwrap();
+        let page_id = *comp_doc.get_pages().values().next().unwrap();
+        let c_id = comp_doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Contents")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        assert_eq!(
+            comp_doc
+                .get_object(c_id)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .dict
+                .get(b"Filter")
+                .unwrap()
+                .as_name()
+                .unwrap(),
+            b"FlateDecode"
+        );
+    }
+
+    #[test]
+    fn put_num_zero_alloc_formatting() {
+        let cases = [
+            (0.0, "0"),
+            (-0.0001, "0"),
+            (12.300, "12.3"),
+            (12.050, "12.05"),
+            (12.005, "12.005"),
+            (12.9999, "13"),
+            (-0.5, "-0.5"),
+            (42.0, "42"),
+            (f64::NAN, "0"),
+            (f64::INFINITY, "0"),
+        ];
+        let mut buf = Vec::with_capacity(32);
+        for (v, expected) in cases {
+            buf.clear();
+            PdfNativeBackend::put_num(&mut buf, v);
+            assert_eq!(std::str::from_utf8(&buf).unwrap(), expected, "for {v}");
+        }
+    }
+
+    #[test]
+    fn reset_clears_state_and_retains_capacity() {
+        let mut b = PdfNativeBackend::new();
+        b.setup_page(200.0, 200.0, 203.0);
+        b.setup_font_manager(FontManager::shared_default());
+        b.draw_text(10, 20, '0', Some(24), None, 'N', "PAGE1", false, None)
+            .unwrap();
+        b.draw_graphic_field(10, 60, 8, 1, &[0xFF], false).unwrap();
+        b.new_page().unwrap();
+        b.draw_text(10, 20, 'A', Some(18), None, 'N', "PAGE2", true, None)
+            .unwrap();
+
+        let cap_content = b.content.capacity();
+        let cap_pages = b.finished_pages.capacity();
+        let cap_images = b.images.capacity();
+        let cap_fonts = b.used_fonts.capacity();
+
+        b.reset();
+        assert!(b.content.is_empty());
+        assert!(b.finished_pages.is_empty());
+        assert!(b.finished_page_reverse.is_empty());
+        assert!(!b.uses_reverse_print);
+        assert!(b.images.is_empty());
+        assert!(b.image_dedup.is_empty());
+        assert!(b.used_fonts.is_empty());
+        assert!(b.font_order.is_empty());
+        assert!(b.content.capacity() >= cap_content);
+        assert!(b.finished_pages.capacity() >= cap_pages);
+        assert!(b.images.capacity() >= cap_images);
+        assert!(b.used_fonts.capacity() >= cap_fonts);
+
+        // Reuse backend cleanly for a brand-new label
+        b.setup_page(200.0, 200.0, 203.0);
+        b.draw_text(10, 20, 'A', Some(18), None, 'N', "FRESH", false, None)
+            .unwrap();
+        let pdf = b.finalize().unwrap();
+        let doc = Document::load_mem(&pdf).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+        assert_eq!(font_dict_for(&doc).len(), 1);
+        assert_eq!(xobject_dict_for(&doc).len(), 0);
     }
 }

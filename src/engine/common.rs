@@ -1,4 +1,135 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 pub use crate::ast::commons::Barcode1DKind;
+pub use crate::forge::zpl::{IfPredicate, MissingVariablePolicy, VariableResolver};
+use crate::{ZplError, ZplResult};
+
+/// Formats an `[r, g, b]` color tuple as `#RRGGBB` for legacy string-typed backend calls.
+#[inline]
+pub(crate) fn format_hex_color(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// One pre-parsed segment of a template string containing `{{var}}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplatePart {
+    Literal(String),
+    Var(String),
+}
+
+/// Pre-compiled template string with a zero-scan, zero-allocation fast path for static text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateString {
+    /// No `{{...}}` placeholders; backed by `Arc<str>` for cheap sharing.
+    Static(Arc<str>),
+    /// Pre-parsed sequence of literal and variable segments.
+    Compiled(Vec<TemplatePart>),
+}
+
+impl TemplateString {
+    /// Compiles `raw` once into either `Static` (zero-scan fast path) or `Compiled` segments.
+    pub fn compile(raw: &str) -> Self {
+        if !raw.contains("{{") {
+            return Self::Static(Arc::from(raw));
+        }
+
+        let mut parts: Vec<TemplatePart> = Vec::new();
+        let mut last_pos = 0;
+        let mut cursor = 0;
+        let mut found_var = false;
+
+        while let Some(start_offset) = raw[cursor..].find("{{") {
+            let start = cursor + start_offset;
+            if let Some(end_offset) = raw[start + 2..].find("}}") {
+                let end = start + 2 + end_offset;
+                let key = &raw[start + 2..end];
+                if start > last_pos {
+                    parts.push(TemplatePart::Literal(raw[last_pos..start].to_owned()));
+                }
+                parts.push(TemplatePart::Var(key.to_owned()));
+                found_var = true;
+                last_pos = end + 2;
+                cursor = last_pos;
+                continue;
+            }
+            cursor = start + 2;
+        }
+
+        if !found_var {
+            return Self::Static(Arc::from(raw));
+        }
+        if last_pos < raw.len() {
+            parts.push(TemplatePart::Literal(raw[last_pos..].to_owned()));
+        }
+        Self::Compiled(parts)
+    }
+
+    /// Resolves this template against `variables` using `policy`.
+    ///
+    /// Static templates return `Cow::Borrowed` with zero scanning and zero allocation.
+    pub fn resolve<'a, V: VariableResolver + ?Sized>(
+        &'a self,
+        variables: &V,
+        policy: MissingVariablePolicy,
+    ) -> ZplResult<Cow<'a, str>> {
+        match self {
+            Self::Static(s) => Ok(Cow::Borrowed(s)),
+            Self::Compiled(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        TemplatePart::Literal(lit) => out.push_str(lit),
+                        TemplatePart::Var(key) => match variables.get(key) {
+                            Some(val) => out.push_str(val),
+                            None => match policy {
+                                MissingVariablePolicy::KeepLiteral => {
+                                    out.push_str("{{");
+                                    out.push_str(key);
+                                    out.push_str("}}");
+                                }
+                                MissingVariablePolicy::Empty => {}
+                                MissingVariablePolicy::Error => {
+                                    return Err(ZplError::InstructionError(format!(
+                                        "Missing template variable: {key}"
+                                    )));
+                                }
+                            },
+                        },
+                    }
+                }
+                Ok(Cow::Owned(out))
+            }
+        }
+    }
+
+    /// Returns `true` when this template contains no `{{var}}` placeholders.
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        matches!(self, Self::Static(_))
+    }
+
+    /// Returns the raw text if this template is static.
+    #[inline]
+    pub fn as_static(&self) -> Option<&str> {
+        match self {
+            Self::Static(s) => Some(s),
+            Self::Compiled(_) => None,
+        }
+    }
+
+    /// Iterates over variable names referenced by this template in order of appearance.
+    pub fn raw_variables(&self) -> impl Iterator<Item = &str> {
+        let slice: &[TemplatePart] = match self {
+            Self::Static(_) => &[],
+            Self::Compiled(parts) => parts.as_slice(),
+        };
+        slice.iter().filter_map(|p| match p {
+            TemplatePart::Var(key) => Some(key.as_str()),
+            TemplatePart::Literal(_) => None,
+        })
+    }
+}
 
 /// Represents a self-contained ZPL instruction ready for rendering.
 ///
@@ -25,16 +156,16 @@ pub enum ZplInstruction {
         width: Option<u32>,
         /// Field orientation from `^A` (N, R, I, B).
         orientation: char,
-        /// Text content.
-        text: String,
+        /// Pre-compiled text content.
+        text: TemplateString,
         /// Whether to print white-on-black.
         reverse_print: bool,
-        /// Custom text color.
-        color: Option<String>,
+        /// Pre-parsed custom text color (`[R, G, B]`).
+        color: Option<[u8; 3]>,
         /// `^FB` block formatting (wrap, max lines, justification).
         block: Option<TextBlock>,
         /// Condition for this instruction.
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a rectangular box.
     GraphicBox {
@@ -44,10 +175,10 @@ pub enum ZplInstruction {
         height: u32,
         thickness: u32,
         color: char,
-        custom_color: Option<String>,
+        custom_color: Option<[u8; 3]>,
         rounding: u32,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a circle.
     GraphicCircle {
@@ -56,9 +187,9 @@ pub enum ZplInstruction {
         radius: u32,
         thickness: u32,
         color: char,
-        custom_color: Option<String>,
+        custom_color: Option<[u8; 3]>,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws an ellipse.
     GraphicEllipse {
@@ -68,19 +199,19 @@ pub enum ZplInstruction {
         height: u32,
         thickness: u32,
         color: char,
-        custom_color: Option<String>,
+        custom_color: Option<[u8; 3]>,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
-    /// Renders a bitmap graphic.
+    /// Renders a bitmap graphic (shared via `Arc<[u8]>`).
     GraphicField {
         x: u32,
         y: u32,
         width: u32,
         height: u32,
-        data: Vec<u8>,
+        data: Arc<[u8]>,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Renders a custom color image (extension).
     CustomImage {
@@ -92,9 +223,9 @@ pub enum ZplInstruction {
         width: u32,
         /// Requested height (0 for natural/proportional).
         height: u32,
-        /// Base64 encoded image data.
-        data: String,
-        condition: Option<(String, String)>,
+        /// Pre-compiled Base64 encoded image data.
+        data: TemplateString,
+        condition: Option<IfPredicate>,
     },
     /// Draws a Code 128 barcode.
     Code128 {
@@ -109,9 +240,9 @@ pub enum ZplInstruction {
         interpretation_line_above: char,
         check_digit: char,
         mode: char,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a QR Code.
     QRCode {
@@ -122,9 +253,9 @@ pub enum ZplInstruction {
         magnification: u32,
         error_correction: char,
         mask: u32,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a generic 1-D barcode (EAN-13, EAN-8, UPC-A, UPC-E, ITF, Code 93,
     /// Codabar, MSI, POSTNET, Extension 2/5, Code 11, PLANET, Industrial/Standard 2of5,
@@ -148,9 +279,9 @@ pub enum ZplInstruction {
         start_char: char,
         /// Stop character (`^BK` `l`, defaults to `'A'`).
         stop_char: char,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a MicroPDF417 2D barcode (`^BF`).
     MicroPdf417 {
@@ -159,9 +290,9 @@ pub enum ZplInstruction {
         orientation: char,
         height: u32,
         mode: u32,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws an Aztec Code 2D barcode (`^B0`/`^BO`).
     AztecCode {
@@ -174,9 +305,9 @@ pub enum ZplInstruction {
         menu_symbol: bool,
         symbols_count: u32,
         id_field: Option<String>,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a GS1 DataBar / RSS barcode (`^BR`).
     GS1DataBar {
@@ -188,9 +319,9 @@ pub enum ZplInstruction {
         separator_height: u32,
         height: u32,
         segment_width: u32,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a CODABLOCK barcode (`^BB`).
     Codablock {
@@ -203,9 +334,9 @@ pub enum ZplInstruction {
         columns: Option<u32>,
         rows: Option<u32>,
         mode: char,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a Code 49 stacked barcode (`^B4`).
     Code49 {
@@ -216,9 +347,9 @@ pub enum ZplInstruction {
         module_width: u32,
         interpretation_line: char,
         mode: char,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a UPS MaxiCode hexagonal barcode (`^BD`).
     MaxiCode {
@@ -227,9 +358,9 @@ pub enum ZplInstruction {
         mode: u32,
         symbol_number: u32,
         total_symbols: u32,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a TLC39 composite barcode (`^BT`).
     Tlc39 {
@@ -241,9 +372,9 @@ pub enum ZplInstruction {
         c39_height: u32,
         mpdf_width: u32,
         mpdf_row_height: u32,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a diagonal line (`^GD`).
     GraphicDiagonal {
@@ -253,11 +384,11 @@ pub enum ZplInstruction {
         height: u32,
         thickness: u32,
         color: char,
-        custom_color: Option<String>,
+        custom_color: Option<[u8; 3]>,
         /// Leaning: 'R' (`/`) or 'L' (`\`).
         diagonal_orientation: char,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a Data Matrix (ECC 200) barcode (`^BX`).
     DataMatrix {
@@ -272,9 +403,9 @@ pub enum ZplInstruction {
         format_id: Option<u32>,
         escape_char: Option<char>,
         aspect_ratio: Option<u32>,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a PDF417 barcode (`^B7`).
     Pdf417 {
@@ -293,9 +424,9 @@ pub enum ZplInstruction {
         rows: Option<u32>,
         /// Whether to emit truncated PDF417.
         truncate: bool,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
     /// Draws a Code 39 barcode.
     Code39 {
@@ -309,9 +440,9 @@ pub enum ZplInstruction {
         ratio: f32,
         interpretation_line: char,
         interpretation_line_above: char,
-        data: String,
+        data: TemplateString,
         reverse_print: bool,
-        condition: Option<(String, String)>,
+        condition: Option<IfPredicate>,
     },
 }
 

@@ -4,12 +4,228 @@
 //! and custom extensions `^IFC`, `^GIC`, `^GLC`, `^GTC`) into standard, printer-ready
 //! ZPL II text without losing hardware/format commands or barcode parameters.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use crate::ZplResult;
 use crate::ast::cmd::Command;
 use crate::ast::commons::Barcode1DKind;
+
+/// Zero-copy variable lookup trait for template substitution (`{{var}}`) and `^IFC` conditions.
+pub trait VariableResolver {
+    /// Returns the replacement value for `key`, or `None` if absent.
+    fn get(&self, key: &str) -> Option<&str>;
+}
+
+impl<T: VariableResolver + ?Sized> VariableResolver for &T {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        (**self).get(key)
+    }
+}
+
+impl VariableResolver for HashMap<String, String> {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        HashMap::get(self, key).map(String::as_str)
+    }
+}
+
+impl VariableResolver for HashMap<&str, &str> {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        HashMap::get(self, key).copied()
+    }
+}
+
+impl VariableResolver for BTreeMap<String, String> {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        BTreeMap::get(self, key).map(String::as_str)
+    }
+}
+
+impl VariableResolver for BTreeMap<&str, &str> {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        BTreeMap::get(self, key).copied()
+    }
+}
+
+impl VariableResolver for [(&str, &str)] {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        self.iter()
+            .find_map(|&(k, v)| if k == key { Some(v) } else { None })
+    }
+}
+
+impl<const N: usize> VariableResolver for [(&str, &str); N] {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        VariableResolver::get(self.as_slice(), key)
+    }
+}
+
+impl VariableResolver for () {
+    #[inline]
+    fn get(&self, _key: &str) -> Option<&str> {
+        None
+    }
+}
+
+/// Adapter turning a closure `Fn(&str) -> Option<&'static str>` into a [`VariableResolver`].
+///
+/// For lookups borrowing non-`'static` state, implement [`VariableResolver`] directly on a struct.
+pub struct FnResolver<F>(pub F);
+
+impl<F> VariableResolver for FnResolver<F>
+where
+    F: Fn(&str) -> Option<&'static str>,
+{
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        (self.0)(key)
+    }
+}
+
+/// Policy controlling how missing `{{var}}` placeholders are handled during rendering/export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissingVariablePolicy {
+    /// Leave the original `{{var}}` placeholder verbatim (default).
+    #[default]
+    KeepLiteral,
+    /// Replace missing placeholders with an empty string.
+    Empty,
+    /// Return [`crate::ZplError::InstructionError`] when a placeholder is missing.
+    Error,
+}
+
+/// Compiled predicate for `^IFC` conditional fields.
+///
+/// Evaluation rules:
+/// - `Eq`: `variables.get(var) == Some(expected)` (`^IFCvar,expected`, `^IFCvar==expected`, `^IFCvar,==expected`).
+/// - `NotEq`: `variables.get(var) != Some(expected)` (`^IFCvar!=expected`, `^IFCvar,!=expected`).
+/// - `Truthy`: `variables.get(var)` is `Some(v)` and `!v.trim().is_empty()` (`^IFCvar,`).
+/// - `Falsy`: `variables.get(var)` is `None` or `v.trim().is_empty()` (`^IFC!var,`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IfPredicate {
+    /// Equality match (`var == expected`).
+    Eq { var: String, expected: String },
+    /// Inequality match (`var != expected`).
+    NotEq { var: String, expected: String },
+    /// Truthy check (present and non-empty after trim).
+    Truthy { var: String },
+    /// Negated check (missing or empty after trim).
+    Falsy { var: String },
+}
+
+impl IfPredicate {
+    /// Parses an `^IFC` `(variable, value)` pair into a structured predicate.
+    ///
+    /// Supports both legacy `^IFCvar,expected` and extended forms:
+    /// - `^IFCvar==expected` (or `^IFCvar,==expected`)
+    /// - `^IFCvar!=expected` (or `^IFCvar,!=expected`)
+    /// - `^IFCvar` / `^IFCvar,` (truthy: non-empty after trim)
+    /// - `^IFC!var` / `^IFC!var,` (falsy: missing or empty after trim)
+    pub fn from_parts(variable: &str, value: &str) -> Self {
+        let var = variable.trim();
+        let val = value.trim();
+
+        if val.is_empty() {
+            if let Some((lhs, rhs)) = var.split_once("!=") {
+                return Self::NotEq {
+                    var: lhs.trim().to_owned(),
+                    expected: rhs.trim().to_owned(),
+                };
+            }
+            if let Some((lhs, rhs)) = var.split_once("==") {
+                return Self::Eq {
+                    var: lhs.trim().to_owned(),
+                    expected: rhs.trim().to_owned(),
+                };
+            }
+            if let Some(neg) = var.strip_prefix('!') {
+                return Self::Falsy {
+                    var: neg.trim().to_owned(),
+                };
+            }
+            return Self::Truthy {
+                var: var.to_owned(),
+            };
+        }
+
+        if let Some(expected) = val.strip_prefix("!=") {
+            return Self::NotEq {
+                var: var.to_owned(),
+                expected: expected.trim().to_owned(),
+            };
+        }
+        if let Some(expected) = val.strip_prefix("==") {
+            return Self::Eq {
+                var: var.to_owned(),
+                expected: expected.trim().to_owned(),
+            };
+        }
+
+        Self::Eq {
+            var: var.to_owned(),
+            expected: val.to_owned(),
+        }
+    }
+
+    /// Returns the variable name referenced by this predicate.
+    pub fn variable(&self) -> &str {
+        match self {
+            Self::Eq { var, .. }
+            | Self::NotEq { var, .. }
+            | Self::Truthy { var }
+            | Self::Falsy { var } => var,
+        }
+    }
+
+    /// Evaluates this predicate against `variables`.
+    pub fn matches<V: VariableResolver + ?Sized>(&self, variables: &V) -> bool {
+        match self {
+            Self::Eq { var, expected } => variables.get(var) == Some(expected.as_str()),
+            Self::NotEq { var, expected } => variables.get(var) != Some(expected.as_str()),
+            Self::Truthy { var } => variables.get(var).is_some_and(|v| !v.trim().is_empty()),
+            Self::Falsy { var } => variables.get(var).is_none_or(|v| v.trim().is_empty()),
+        }
+    }
+}
+
+/// Severity level for a [`ZplDiagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiagnosticSeverity {
+    /// Informational notice (e.g., custom extension command in use).
+    Info,
+    /// Potential issue (e.g., unsupported command or out-of-bounds element).
+    Warning,
+}
+
+/// Classification of a [`ZplDiagnostic`] emitted by `ZplEngine::diagnostics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiagnosticKind {
+    /// Command not natively recognized by the parser/engine.
+    UnsupportedCommand,
+    /// Rendered element lies outside the configured label dimensions.
+    OutOfBounds,
+    /// `zpl-forge` custom extension command (`^GIC`, `^GTC`, `^GLC`, `^IFC`).
+    CustomExtension,
+}
+
+/// Non-fatal diagnostic emitted when inspecting a parsed ZPL label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZplDiagnostic {
+    /// Diagnostic severity.
+    pub severity: DiagnosticSeverity,
+    /// Diagnostic category.
+    pub kind: DiagnosticKind,
+    /// Human-readable description.
+    pub message: String,
+}
 
 /// Luminance threshold above which a custom hex color (`^GLC` / `^GTC`) is treated
 /// as white when `ZplExportOptions::preserve_white_colors` is enabled.
@@ -96,12 +312,12 @@ impl ZplExportOptions {
 
 /// Replaces `{{key}}` placeholders with values from `variables`.
 /// Placeholders whose keys are absent remain untouched.
-pub(crate) fn replace_vars<'a>(
+pub(crate) fn replace_vars<'a, V: VariableResolver + ?Sized>(
     s: &'a str,
-    variables: &HashMap<String, String>,
-) -> std::borrow::Cow<'a, str> {
-    if variables.is_empty() || !s.contains("{{") {
-        return std::borrow::Cow::Borrowed(s);
+    variables: &V,
+) -> Cow<'a, str> {
+    if !s.contains("{{") {
+        return Cow::Borrowed(s);
     }
 
     let mut result = String::new();
@@ -131,17 +347,32 @@ pub(crate) fn replace_vars<'a>(
 
     if found {
         result.push_str(&s[last_pos..]);
-        std::borrow::Cow::Owned(result)
+        Cow::Owned(result)
     } else {
-        std::borrow::Cow::Borrowed(s)
+        Cow::Borrowed(s)
     }
 }
 
-/// Transpiles a slice of parsed AST `Command`s into official ZPL II text.
-pub(crate) fn transpile_commands(
+/// Transpiles a slice of parsed AST `Command`s into official ZPL II text using `KeepLiteral`.
+pub(crate) fn transpile_commands<V: VariableResolver + ?Sized>(
     commands: &[Command],
-    variables: &HashMap<String, String>,
+    variables: &V,
     options: &ZplExportOptions,
+) -> ZplResult<String> {
+    transpile_commands_with_policy(
+        commands,
+        variables,
+        options,
+        MissingVariablePolicy::KeepLiteral,
+    )
+}
+
+/// Transpiles a slice of parsed AST `Command`s into official ZPL II text with a missing-variable policy.
+pub(crate) fn transpile_commands_with_policy<V: VariableResolver + ?Sized>(
+    commands: &[Command],
+    variables: &V,
+    options: &ZplExportOptions,
+    missing_policy: MissingVariablePolicy,
 ) -> ZplResult<String> {
     let mut output = String::new();
 
@@ -171,6 +402,7 @@ pub(crate) fn transpile_commands(
             current_field,
             variables,
             options,
+            missing_policy,
             *label_reverse,
             *custom_text_is_white,
             *custom_line_is_white,
@@ -378,11 +610,13 @@ fn rgb_luma(r: u8, g: u8, b: u8) -> u32 {
 
 /// Evaluates and serializes a single buffered field ending at `^FS` (or flushed
 /// at `^XZ`, before `^XA`, or at EOF).
-fn flush_field(
+#[allow(clippy::too_many_arguments)]
+fn flush_field<V: VariableResolver + ?Sized>(
     out: &mut String,
     field: &[&Command],
-    variables: &HashMap<String, String>,
+    variables: &V,
     options: &ZplExportOptions,
+    missing_policy: MissingVariablePolicy,
     mut label_reverse: bool,
     mut custom_text_is_white: Option<bool>,
     mut custom_line_is_white: Option<bool>,
@@ -429,7 +663,7 @@ fn flush_field(
     }
 
     if let Some((var, expected)) = condition
-        && variables.get(var).map(String::as_str) != Some(expected)
+        && !IfPredicate::from_parts(var, expected).matches(variables)
     {
         // Preserve modal label-level state commands even when the field itself is
         // dropped, while dropping field-scoped commands (including `UnsupportedCommand`,
@@ -533,7 +767,8 @@ fn flush_field(
                     active_fh,
                     variables,
                     options.escape_variable_control_chars,
-                );
+                    missing_policy,
+                )?;
                 field_non_ascii |= non_ascii;
                 if let Some(ind) = injected_fh {
                     line.push_str("^FH");
@@ -577,18 +812,19 @@ fn flush_field(
 /// `active_fh` is `Some(indicator_opt)` only if `^FH` appeared *before* this `^FD`.
 ///
 /// Returns `(resolved_data, injected_fh_indicator, contains_non_ascii)`.
-fn resolve_field_data(
+fn resolve_field_data<V: VariableResolver + ?Sized>(
     raw: &str,
     active_fh: Option<Option<char>>,
-    variables: &HashMap<String, String>,
+    variables: &V,
     escape_control_chars: bool,
-) -> (String, Option<char>, bool) {
+    missing_policy: MissingVariablePolicy,
+) -> ZplResult<(String, Option<char>, bool)> {
     let existing_ind = active_fh.map(|opt| opt.unwrap_or('_'));
 
     // Split into (text, is_from_variable) segments so static template hex escapes
     // remain untouched while runtime values are sanitized when required.
     let mut segments: Vec<(&str, bool)> = Vec::new();
-    if variables.is_empty() || !raw.contains("{{") {
+    if !raw.contains("{{") {
         segments.push((raw, false));
     } else {
         let mut last_pos = 0;
@@ -602,10 +838,26 @@ fn resolve_field_data(
                     if start > last_pos {
                         segments.push((&raw[last_pos..start], false));
                     }
-                    segments.push((value.as_str(), true));
+                    segments.push((value, true));
                     last_pos = end + 2;
                     cursor = last_pos;
                     continue;
+                }
+                match missing_policy {
+                    MissingVariablePolicy::KeepLiteral => {}
+                    MissingVariablePolicy::Empty => {
+                        if start > last_pos {
+                            segments.push((&raw[last_pos..start], false));
+                        }
+                        last_pos = end + 2;
+                        cursor = last_pos;
+                        continue;
+                    }
+                    MissingVariablePolicy::Error => {
+                        return Err(crate::ZplError::InstructionError(format!(
+                            "Missing template variable: {key}"
+                        )));
+                    }
                 }
             }
             cursor = start + 2;
@@ -661,7 +913,7 @@ fn resolve_field_data(
     }
 
     let non_ascii = out.bytes().any(|b| !b.is_ascii());
-    (out, injected_fh, non_ascii)
+    Ok((out, injected_fh, non_ascii))
 }
 
 /// Zero-allocation representation of an optional positional ZPL parameter.
@@ -1520,6 +1772,279 @@ fn emit_standard_command(out: &mut String, cmd: &Command, custom_line_is_white: 
     }
 }
 
+/// Emits any `Command` verbatim, including `zpl-forge` custom extensions (`^GIC`, `^GTC`, `^GLC`, `^IFC`).
+fn emit_any_command(out: &mut String, cmd: &Command) {
+    match cmd {
+        Command::CustomImage {
+            width,
+            height,
+            data,
+        } => {
+            let _ = write!(out, "^GIC{width},{height},{data}");
+        }
+        Command::GraphicTextColor { color } => {
+            out.push_str("^GTC");
+            out.push_str(color);
+        }
+        Command::GraphicLineColor { color } => {
+            out.push_str("^GLC");
+            out.push_str(color);
+        }
+        Command::IfCondition { variable, value } => {
+            let _ = write!(out, "^IFC{variable},{value}");
+        }
+        other => emit_standard_command(out, other, None),
+    }
+}
+
+/// Editable AST representation of a ZPL template/label stream.
+///
+/// Supports formatting, minification, coordinate shifting, and DPI rescaling
+/// without exposing internal `nom` parser types or resorting to fragile regex edits.
+#[derive(Debug, Clone)]
+pub struct ZplDocument {
+    commands: Vec<Command>,
+}
+
+impl ZplDocument {
+    /// Parses a ZPL string into an editable [`ZplDocument`].
+    ///
+    /// # Errors
+    /// Returns [`crate::ZplError::ParseError`] on malformed syntax or [`crate::ZplError::EmptyInput`] if empty.
+    pub fn parse(zpl: &str) -> ZplResult<Self> {
+        let commands = crate::ast::parse_zpl(zpl)?;
+        if commands.is_empty() {
+            return Err(crate::ZplError::EmptyInput);
+        }
+        Ok(Self { commands })
+    }
+
+    /// Formats the document as indented, multi-line ZPL.
+    pub fn format_pretty(&self) -> String {
+        let mut out = String::new();
+        let mut in_label = false;
+        let mut in_field = false;
+
+        for cmd in &self.commands {
+            match cmd {
+                Command::StartFormat => {
+                    if !out.is_empty() {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push('\n');
+                    }
+                    out.push_str("^XA\n");
+                    in_label = true;
+                    in_field = false;
+                }
+                Command::EndFormat => {
+                    if in_field {
+                        out.push('\n');
+                        in_field = false;
+                    }
+                    out.push_str("^XZ");
+                    in_label = false;
+                }
+                Command::FieldSeparator => {
+                    if !in_field && in_label {
+                        out.push_str("  ");
+                    }
+                    out.push_str("^FS\n");
+                    in_field = false;
+                }
+                _ if is_label_state_command(cmd) && !in_field => {
+                    if in_label {
+                        out.push_str("  ");
+                    }
+                    emit_any_command(&mut out, cmd);
+                    out.push('\n');
+                }
+                other => {
+                    if !in_field {
+                        if in_label {
+                            out.push_str("  ");
+                        }
+                        in_field = true;
+                    }
+                    emit_any_command(&mut out, other);
+                }
+            }
+        }
+
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
+    /// Emits compact single-line ZPL with `^FX` comments and extra whitespace removed.
+    pub fn minify(&self) -> String {
+        let mut out = String::new();
+        for cmd in &self.commands {
+            if matches!(cmd, Command::Comment { .. }) {
+                continue;
+            }
+            emit_any_command(&mut out, cmd);
+        }
+        out
+    }
+
+    /// Shifts `^FO`, `^FT`, and `^LH` coordinates by `(dx, dy)` dots, clamping at `>= 0`.
+    pub fn shift(&mut self, dx: i32, dy: i32) {
+        let shift_opt = |coord: &mut Option<u32>, delta: i32| {
+            if let Some(c) = coord {
+                *c = i64::from(*c).saturating_add(i64::from(delta)).max(0) as u32;
+            }
+        };
+        for cmd in &mut self.commands {
+            match cmd {
+                Command::FieldOrigin { x, y, .. }
+                | Command::FieldTypeset { x, y, .. }
+                | Command::LabelHome { x, y } => {
+                    shift_opt(x, dx);
+                    shift_opt(y, dy);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rescales coordinates, font dimensions, graphic dimensions, barcode heights,
+    /// `^BY` module width, `^PW`/`^LL`/`^LH`, and `^FB` width/spacing/indent from `from_dpi` to `to_dpi`.
+    ///
+    /// No-op if either DPI is non-finite or non-positive.
+    pub fn rescale_dpi(&mut self, from_dpi: f32, to_dpi: f32) {
+        if !from_dpi.is_finite() || !to_dpi.is_finite() || from_dpi <= 0.0 || to_dpi <= 0.0 {
+            return;
+        }
+        let scale = f64::from(to_dpi) / f64::from(from_dpi);
+        let scale_u32 = |v: u32| -> u32 {
+            if v == 0 {
+                0
+            } else {
+                (f64::from(v) * scale).round().max(1.0) as u32
+            }
+        };
+        let scale_opt_u32 = |opt: &mut Option<u32>| {
+            if let Some(v) = opt {
+                *v = scale_u32(*v);
+            }
+        };
+        let scale_opt_i32 = |opt: &mut Option<i32>| {
+            if let Some(v) = opt {
+                *v = (f64::from(*v) * scale).round() as i32;
+            }
+        };
+
+        for cmd in &mut self.commands {
+            match cmd {
+                Command::LabelHome { x, y }
+                | Command::FieldOrigin { x, y, .. }
+                | Command::FieldTypeset { x, y, .. } => {
+                    scale_opt_u32(x);
+                    scale_opt_u32(y);
+                }
+                Command::PrintWidth { width } => scale_opt_u32(width),
+                Command::LabelLength { length } => scale_opt_u32(length),
+                Command::FontSpec { height, width, .. }
+                | Command::FontSpecFull { height, width, .. }
+                | Command::FontByName { height, width, .. } => {
+                    scale_opt_u32(height);
+                    scale_opt_u32(width);
+                }
+                Command::FieldBlock {
+                    width,
+                    line_spacing,
+                    indent,
+                    ..
+                } => {
+                    scale_opt_u32(width);
+                    scale_opt_i32(line_spacing);
+                    scale_opt_u32(indent);
+                }
+                Command::GraphicBox {
+                    width,
+                    height,
+                    border_thickness,
+                    ..
+                }
+                | Command::GraphicEllipse {
+                    width,
+                    height,
+                    border_thickness,
+                    ..
+                } => {
+                    scale_opt_u32(width);
+                    scale_opt_u32(height);
+                    scale_opt_u32(border_thickness);
+                }
+                Command::GraphicCircle {
+                    diameter,
+                    border_thickness,
+                    ..
+                } => {
+                    scale_opt_u32(diameter);
+                    scale_opt_u32(border_thickness);
+                }
+                Command::GraphicDiagonal {
+                    width,
+                    height,
+                    thickness,
+                    ..
+                } => {
+                    scale_opt_u32(width);
+                    scale_opt_u32(height);
+                    scale_opt_u32(thickness);
+                }
+                Command::BarcodeDefault {
+                    module_width,
+                    height,
+                    ..
+                } => {
+                    scale_opt_u32(module_width);
+                    scale_opt_u32(height);
+                }
+                Command::Code128 { height, .. }
+                | Command::Code39 { height, .. }
+                | Command::Barcode1D { height, .. }
+                | Command::Codabar { height, .. }
+                | Command::Msi { height, .. }
+                | Command::Codablock { height, .. }
+                | Command::Code49 { height, .. }
+                | Command::DataMatrix { height, .. }
+                | Command::Pdf417 { height, .. }
+                | Command::MicroPdf417 { height, .. }
+                | Command::GS1DataBar { height, .. } => {
+                    scale_opt_u32(height);
+                }
+                Command::Tlc39 {
+                    c39_width,
+                    c39_height,
+                    mpdf_width,
+                    mpdf_row_height,
+                    ..
+                } => {
+                    scale_opt_u32(c39_width);
+                    scale_opt_u32(c39_height);
+                    scale_opt_u32(mpdf_width);
+                    scale_opt_u32(mpdf_row_height);
+                }
+                Command::CustomImage { width, height, .. } => {
+                    *width = scale_u32(*width);
+                    *height = scale_u32(*height);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Serializes the document back to ZPL (preserving custom extensions verbatim).
+    pub fn to_zpl(&self) -> String {
+        self.format_pretty()
+    }
+}
+
 #[cfg(any(feature = "png", feature = "pdf"))]
 const GIC_CACHE_MAX_ENTRIES: usize = 128;
 
@@ -2302,5 +2827,140 @@ mod tests {
         assert!(first.contains("^BXN,4,200,16,16,1,_,2"));
         let second = export(&first, &vars(&[]));
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn variable_resolver_builtin_impls_and_missing_policy() {
+        let mut h_str = HashMap::new();
+        h_str.insert("a", "1");
+        assert_eq!(VariableResolver::get(&h_str, "a"), Some("1"));
+
+        let mut b_owned = BTreeMap::new();
+        b_owned.insert("a".to_owned(), "2".to_owned());
+        assert_eq!(VariableResolver::get(&b_owned, "a"), Some("2"));
+
+        let mut b_str = BTreeMap::new();
+        b_str.insert("a", "3");
+        assert_eq!(VariableResolver::get(&b_str, "a"), Some("3"));
+
+        let arr = [("a", "4"), ("b", "5")];
+        assert_eq!(VariableResolver::get(&arr, "b"), Some("5"));
+        let slice: &[(&str, &str)] = &arr[..];
+        assert_eq!(VariableResolver::get(slice, "a"), Some("4"));
+
+        assert_eq!(VariableResolver::get(&(), "a"), None);
+
+        let resolver = FnResolver(|k: &str| match k {
+            "x" => Some("hi"),
+            _ => None,
+        });
+        assert_eq!(VariableResolver::get(&resolver, "x"), Some("hi"));
+        assert_eq!(VariableResolver::get(&resolver, "y"), None);
+
+        let cmds = crate::ast::parse_zpl("^XA^FO10,10^FDHello {{name}}!^FS^XZ").unwrap();
+        let keep = transpile_commands_with_policy(
+            &cmds,
+            &(),
+            &ZplExportOptions::default(),
+            MissingVariablePolicy::KeepLiteral,
+        )
+        .unwrap();
+        assert_eq!(keep, "^XA\n^FO10,10^FDHello {{name}}!^FS\n^XZ");
+
+        let empty = transpile_commands_with_policy(
+            &cmds,
+            &(),
+            &ZplExportOptions::default(),
+            MissingVariablePolicy::Empty,
+        )
+        .unwrap();
+        assert_eq!(empty, "^XA\n^FO10,10^FDHello !^FS\n^XZ");
+
+        let err = transpile_commands_with_policy(
+            &cmds,
+            &(),
+            &ZplExportOptions::default(),
+            MissingVariablePolicy::Error,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn if_predicate_supports_eq_neq_truthy_and_falsy() {
+        let v = [("role", "admin"), ("blank", "   "), ("note", "ok")];
+
+        assert!(IfPredicate::from_parts("role", "admin").matches(&v));
+        assert!(!IfPredicate::from_parts("role", "guest").matches(&v));
+        assert!(IfPredicate::from_parts("role==admin", "").matches(&v));
+        assert!(IfPredicate::from_parts("role", "==admin").matches(&v));
+        assert!(IfPredicate::from_parts("role!=guest", "").matches(&v));
+        assert!(!IfPredicate::from_parts("role!=admin", "").matches(&v));
+        assert!(IfPredicate::from_parts("role", "!=guest").matches(&v));
+        assert!(IfPredicate::from_parts("note", "").matches(&v));
+        assert!(!IfPredicate::from_parts("blank", "").matches(&v));
+        assert!(!IfPredicate::from_parts("missing", "").matches(&v));
+        assert!(IfPredicate::from_parts("!missing", "").matches(&v));
+        assert!(IfPredicate::from_parts("!blank", "").matches(&v));
+        assert!(!IfPredicate::from_parts("!note", "").matches(&v));
+        assert!(!IfPredicate::from_parts("missing==", "").matches(&()));
+        assert!(IfPredicate::from_parts("empty==", "").matches(&[("empty", "")]));
+
+        let zpl = "^XA\
+            ^FO10,10^IFCrole!=guest,^FDNotGuest^FS\
+            ^FO10,40^IFC!missing,^FDNoMissing^FS\
+            ^FO10,70^IFCblank,^FDHiddenBlank^FS\
+            ^FO10,100^IFCnote,^FDShownNote^FS\
+            ^XZ";
+        let out = export(
+            zpl,
+            &vars(&[("role", "admin"), ("blank", "   "), ("note", "ok")]),
+        );
+        assert!(out.contains("NotGuest"));
+        assert!(out.contains("NoMissing"));
+        assert!(!out.contains("HiddenBlank"));
+        assert!(out.contains("ShownNote"));
+    }
+
+    #[test]
+    fn zpl_document_format_minify_shift_and_rescale() {
+        let mut doc = ZplDocument::parse(
+            "^XA^PW400^LL600^LH10,20^FX header^BY2,3,80^FO50,60^A0N,30,20^FB200,2,4,L,10^FDHi^FS^FO10,10^GB100,50,2^FS^XZ",
+        )
+        .unwrap();
+
+        let pretty = doc.format_pretty();
+        assert!(pretty.starts_with("^XA\n  ^PW400\n"));
+        assert!(pretty.contains("^FX header\n"));
+        assert!(pretty.ends_with("^XZ"));
+
+        let mini = doc.minify();
+        assert!(!mini.contains('\n'));
+        assert!(!mini.contains("^FX"));
+        assert!(mini.contains("^FDHi^FS"));
+
+        doc.shift(-100, 15);
+        let shifted = doc.minify();
+        assert!(shifted.contains("^LH0,35"));
+        assert!(shifted.contains("^FO0,75"));
+
+        // Rescale 200 -> 300 DPI (1.5x).
+        let mut doc2 = ZplDocument::parse(
+            "^XA^PW400^LL600^LH10,20^BY2,3,80^FO50,60^A0N,30,20^FB200,2,4,L,10^FDHi^FS^FO10,10^GB100,50,2^FS^FO20,20^GC40,2^FS^FO30,30^GE60,40,2^FS^FO40,40^GD50,30,2^FS^FO50,50^BCN,60^FD1^FS^XZ",
+        )
+        .unwrap();
+        doc2.rescale_dpi(200.0, 300.0);
+        let scaled = doc2.to_zpl();
+        assert!(scaled.contains("^PW600"));
+        assert!(scaled.contains("^LL900"));
+        assert!(scaled.contains("^LH15,30"));
+        assert!(scaled.contains("^BY3,3,120"));
+        assert!(scaled.contains("^FO75,90"));
+        assert!(scaled.contains("^A0N,45,30"));
+        assert!(scaled.contains("^FB300,2,6,L,15"));
+        assert!(scaled.contains("^GB150,75,3"));
+        assert!(scaled.contains("^GC60,3"));
+        assert!(scaled.contains("^GE90,60,3"));
+        assert!(scaled.contains("^GD75,45,3"));
+        assert!(scaled.contains("^BCN,90"));
     }
 }

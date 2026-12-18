@@ -1,14 +1,21 @@
 //! PNG rendering backend for ZPL label output.
 //!
 //! This module provides [`PngBackend`], which rasterizes ZPL commands into
-//! RGB PNG images using the `image` and `imageproc` crates.
+//! adaptive monochrome (`L8`) or color (`RGB8`) PNG images using the `image`
+//! and `imageproc` crates.
 
 use std::cmp::max;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use ab_glyph::{Font, ScaleFont};
+use ab_glyph::{Font, FontArc, PxScaleFont, ScaleFont};
 use image::{
-    ImageBuffer, Rgb, RgbImage, Rgba, RgbaImage,
+    ExtendedColorType, GrayImage, ImageBuffer, ImageEncoder, Luma, LumaA, Rgb, RgbImage, Rgba,
+    RgbaImage,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
     imageops::{overlay, rotate90, rotate180, rotate270},
 };
 use imageproc::drawing::{draw_filled_rect_mut, draw_text_mut};
@@ -81,14 +88,223 @@ fn inside_pointy_hex(dx: f32, dy: f32, r: f32) -> bool {
 /// Fraction of the `^BZ`/`^B5` field height used by half-height postal bars.
 const POSTAL_SHORT_RATIO: f32 = 0.4;
 
+/// Maximum approximate byte footprint of cached `^GIC` images (16 MiB).
+const GIC_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of cached `^GIC` entries.
+const GIC_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Compact lookup key for decoded and resized `^GIC` images.
+///
+/// Never stores raw base64 payloads as keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GicCacheKey {
+    fnv_hash: u64,
+    std_hash: u64,
+    data_len: usize,
+    target_w: u32,
+    target_h: u32,
+}
+
+impl GicCacheKey {
+    fn compute(data: &str, target_w: u32, target_h: u32) -> Self {
+        let bytes = data.as_bytes();
+        let mut fnv: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            fnv ^= u64::from(b);
+            fnv = fnv.wrapping_mul(0x100000001b3);
+        }
+        let mut hasher = DefaultHasher::new();
+        hasher.write(bytes);
+        Self {
+            fnv_hash: fnv,
+            std_hash: hasher.finish(),
+            data_len: bytes.len(),
+            target_w,
+            target_h,
+        }
+    }
+}
+
+/// Decoded and resized `^GIC` image stored in minimal channel format.
+enum CachedGicImage {
+    Gray(GrayImage),
+    Rgb(RgbImage),
+}
+
+impl CachedGicImage {
+    fn from_rgb(img: RgbImage) -> Self {
+        if is_gray_rgb_image(&img) {
+            let (w, h) = img.dimensions();
+            let raw = img.into_raw();
+            let mut gray = Vec::with_capacity(raw.len() / 3);
+            for p in raw.as_chunks::<3>().0 {
+                gray.push(p[0]);
+            }
+            Self::Gray(GrayImage::from_raw(w, h, gray).expect("gray buffer size matches dims"))
+        } else {
+            Self::Rgb(img)
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        match self {
+            Self::Gray(img) => img.as_raw().len(),
+            Self::Rgb(img) => img.as_raw().len(),
+        }
+    }
+}
+
+struct GicCacheEntry {
+    image: Arc<CachedGicImage>,
+    byte_size: usize,
+    last_used: AtomicU64,
+}
+
+struct GicCache {
+    entries: HashMap<GicCacheKey, GicCacheEntry>,
+    total_bytes: usize,
+    clock: AtomicU64,
+}
+
+impl GicCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: AtomicU64::new(1),
+        }
+    }
+
+    fn get(&self, key: &GicCacheKey) -> Option<Arc<CachedGicImage>> {
+        let entry = self.entries.get(key)?;
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+        entry.last_used.store(tick, Ordering::Relaxed);
+        Some(Arc::clone(&entry.image))
+    }
+
+    fn insert_with_limits(
+        &mut self,
+        key: GicCacheKey,
+        image: Arc<CachedGicImage>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        let byte_size = image.byte_size();
+        if max_entries == 0 || byte_size > max_bytes {
+            return;
+        }
+        if let Some(existing) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.byte_size);
+        }
+        while self.entries.len() >= max_entries
+            || self.total_bytes.saturating_add(byte_size) > max_bytes
+        {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(victim) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(victim.byte_size);
+            }
+        }
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.entries.insert(
+            key,
+            GicCacheEntry {
+                image,
+                byte_size,
+                last_used: AtomicU64::new(tick),
+            },
+        );
+    }
+}
+
+fn global_gic_cache() -> &'static RwLock<GicCache> {
+    static CACHE: OnceLock<RwLock<GicCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(GicCache::new()))
+}
+
+#[inline]
+fn is_color_rgb(rgb: [u8; 3]) -> bool {
+    rgb[0] != rgb[1] || rgb[1] != rgb[2]
+}
+
+#[inline]
+fn is_gray_rgb_image(img: &RgbImage) -> bool {
+    img.as_raw()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .all(|p| p[0] == p[1] && p[1] == p[2])
+}
+
+#[inline]
+fn measure_text_width_scaled(font: &FontArc, scaled: &PxScaleFont<&FontArc>, text: &str) -> u32 {
+    let mut w = 0.0_f32;
+    let mut last = None;
+    for c in text.chars() {
+        let gid = font.glyph_id(c);
+        if let Some(prev) = last {
+            w += scaled.kern(prev, gid);
+        }
+        w += scaled.h_advance(gid);
+        last = Some(gid);
+    }
+    w.ceil() as u32
+}
+
+/// Adaptive canvas starting as 1-byte/pixel grayscale (`L8`) and promoting
+/// lazily to 3-byte/pixel `RGB8` only when a non-grayscale color is drawn.
+enum Canvas {
+    Gray(GrayImage),
+    Rgb(RgbImage),
+}
+
+impl Canvas {
+    #[inline]
+    fn empty() -> Self {
+        Self::Gray(ImageBuffer::new(0, 0))
+    }
+
+    #[inline]
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Gray(img) => img.dimensions(),
+            Self::Rgb(img) => img.dimensions(),
+        }
+    }
+
+    #[cfg(test)]
+    fn pixel_rgb(&self, x: u32, y: u32) -> [u8; 3] {
+        match self {
+            Self::Gray(img) => {
+                let l = img[(x, y)].0[0];
+                [l, l, l]
+            }
+            Self::Rgb(img) => img[(x, y)].0,
+        }
+    }
+}
+
 /// A rendering backend that produces PNG images.
 ///
-/// This backend uses the `image` and `imageproc` crates to draw ZPL instructions
-/// onto an RGB canvas.
+/// Pages start as a monochrome 8-bit grayscale canvas (`L8`, 1 byte/pixel) and
+/// lazily promote to `RGB8` (3 bytes/pixel) only if a non-grayscale color is
+/// actually drawn via `^GTC`, `^GLC`, or a color `^GIC` image.
 pub struct PngBackend {
-    canvas: RgbImage,
+    canvas: Canvas,
     font_manager: Option<Arc<FontManager>>,
     resolution: f32,
+    compression: CompressionType,
+    filter: FilterType,
+    initialized: bool,
+    cleared: bool,
+    has_color: bool,
 }
 
 impl Default for PngBackend {
@@ -101,37 +317,65 @@ impl PngBackend {
     /// Creates a new `PngBackend` instance with an empty canvas.
     pub fn new() -> Self {
         Self {
-            canvas: ImageBuffer::new(0, 0),
+            canvas: Canvas::empty(),
             font_manager: None,
             resolution: 203.0,
+            compression: CompressionType::Default,
+            filter: FilterType::Adaptive,
+            initialized: false,
+            cleared: false,
+            has_color: false,
         }
     }
 
-    /// Performs an XOR overlay of a source image onto the canvas at (x, y).
-    fn xor_overlay(&mut self, src: &RgbImage, x: i64, y: i64) {
-        let (sw, sh) = src.dimensions();
-        let (cw, ch) = self.canvas.dimensions();
+    /// Configures the PNG deflate compression level used by [`finalize`](ZplForgeBackend::finalize).
+    pub fn with_compression(mut self, compression: CompressionType) -> Self {
+        self.compression = compression;
+        self
+    }
 
-        for sy in 0..sh {
-            let dy = y + sy as i64;
-            if dy < 0 || dy >= ch as i64 {
-                continue;
+    /// Configures the PNG row filter used by [`finalize`](ZplForgeBackend::finalize).
+    pub fn with_filter(mut self, filter: FilterType) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Preset favoring encoding speed (`CompressionType::Fast` + `FilterType::Sub`).
+    pub fn fast(mut self) -> Self {
+        self.compression = CompressionType::Fast;
+        self.filter = FilterType::Sub;
+        self
+    }
+
+    /// Lazily promotes the canvas from `Gray` (`L8`) to `Rgb` (`RGB8`).
+    fn promote_to_rgb(&mut self) -> &mut RgbImage {
+        if matches!(self.canvas, Canvas::Gray(_)) {
+            let gray = match std::mem::replace(&mut self.canvas, Canvas::empty()) {
+                Canvas::Gray(g) => g,
+                Canvas::Rgb(_) => unreachable!(),
+            };
+            let (w, h) = gray.dimensions();
+            let raw = gray.into_raw();
+            let mut rgb_buf = Vec::with_capacity(raw.len().saturating_mul(3));
+            for l in raw {
+                rgb_buf.push(l);
+                rgb_buf.push(l);
+                rgb_buf.push(l);
             }
+            let rgb = RgbImage::from_raw(w, h, rgb_buf).expect("RGB buffer size matches dims");
+            self.canvas = Canvas::Rgb(rgb);
+            self.has_color = true;
+        }
+        match &mut self.canvas {
+            Canvas::Rgb(rgb) => rgb,
+            Canvas::Gray(_) => unreachable!(),
+        }
+    }
 
-            for sx in 0..sw {
-                let dx = x + sx as i64;
-                if dx < 0 || dx >= cw as i64 {
-                    continue;
-                }
-
-                let src_pixel = src[(sx, sy)];
-                if src_pixel.0 != [255, 255, 255] {
-                    let dest_pixel = &mut self.canvas[(dx as u32, dy as u32)];
-                    dest_pixel.0[0] ^= 255;
-                    dest_pixel.0[1] ^= 255;
-                    dest_pixel.0[2] ^= 255;
-                }
-            }
+    #[inline]
+    fn ensure_color(&mut self, rgb: [u8; 3]) {
+        if is_color_rgb(rgb) {
+            self.promote_to_rgb();
         }
     }
 
@@ -145,12 +389,26 @@ impl PngBackend {
         let x_end = (left + i64::from(rect.width())).clamp(0, i64::from(cw)) as u32;
         let y_end = (top + i64::from(rect.height())).clamp(0, i64::from(ch)) as u32;
 
-        for py in y_start..y_end {
-            for px in x_start..x_end {
-                let pixel = &mut self.canvas[(px, py)];
-                pixel.0[0] ^= 255;
-                pixel.0[1] ^= 255;
-                pixel.0[2] ^= 255;
+        match &mut self.canvas {
+            Canvas::Gray(img) => {
+                let stride = cw as usize;
+                let buf = img.as_mut();
+                for py in y_start..y_end {
+                    let row = py as usize * stride;
+                    for p in &mut buf[row + x_start as usize..row + x_end as usize] {
+                        *p ^= 255;
+                    }
+                }
+            }
+            Canvas::Rgb(img) => {
+                for py in y_start..y_end {
+                    for px in x_start..x_end {
+                        let pixel = &mut img[(px, py)];
+                        pixel.0[0] ^= 255;
+                        pixel.0[1] ^= 255;
+                        pixel.0[2] ^= 255;
+                    }
+                }
             }
         }
     }
@@ -174,30 +432,6 @@ impl PngBackend {
             return Err(ZplError::BackendError(
                 "Barcode data exceeds the raster input limit".into(),
             ));
-        }
-        Ok(())
-    }
-
-    /// Helper to execute a drawing operation.
-    fn draw_wrapper<F>(
-        &mut self,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        reverse_print: bool,
-        draw_op: F,
-    ) -> ZplResult<()>
-    where
-        F: FnOnce(&mut RgbImage, i32, i32),
-    {
-        Self::validate_draw_bounds(x, y, width, height)?;
-        if reverse_print {
-            let mut temp_buf = ImageBuffer::from_pixel(width, height, Rgb([255, 255, 255]));
-            draw_op(&mut temp_buf, 0, 0);
-            self.xor_overlay(&temp_buf, x as i64, y as i64);
-        } else {
-            draw_op(&mut self.canvas, x as i32, y as i32);
         }
         Ok(())
     }
@@ -232,13 +466,25 @@ impl PngBackend {
 
     #[inline]
     fn paint_pixel(&mut self, px: u32, py: u32, color: Rgb<u8>, reverse_print: bool) {
-        let pixel = &mut self.canvas[(px, py)];
-        if reverse_print {
-            pixel.0[0] ^= 255;
-            pixel.0[1] ^= 255;
-            pixel.0[2] ^= 255;
-        } else {
-            *pixel = color;
+        match &mut self.canvas {
+            Canvas::Gray(img) => {
+                let p = &mut img[(px, py)].0[0];
+                if reverse_print {
+                    *p ^= 255;
+                } else {
+                    *p = color.0[0];
+                }
+            }
+            Canvas::Rgb(img) => {
+                let pixel = &mut img[(px, py)];
+                if reverse_print {
+                    pixel.0[0] ^= 255;
+                    pixel.0[1] ^= 255;
+                    pixel.0[2] ^= 255;
+                } else {
+                    *pixel = color;
+                }
+            }
         }
     }
 
@@ -287,6 +533,9 @@ impl PngBackend {
         else {
             return Ok(());
         };
+        if !reverse_print {
+            self.ensure_color(draw_color.0);
+        }
 
         let rx = width as f32 * 0.5;
         let ry = height as f32 * 0.5;
@@ -339,18 +588,99 @@ impl PngBackend {
             None => 0,
         }
     }
+
+    fn decode_resize_gic_cached(
+        data: &str,
+        width: u32,
+        height: u32,
+    ) -> ZplResult<Arc<CachedGicImage>> {
+        let trimmed = data.trim();
+        let key = GicCacheKey::compute(trimmed, width, height);
+        if let Ok(cache) = global_gic_cache().read()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok(hit);
+        }
+
+        let img = super::decode_color_image(trimmed)?;
+        let (orig_w, orig_h) = img.dimensions();
+        super::validate_raster_dimensions(orig_w, orig_h)?;
+        let (target_w, target_h) = match (width, height) {
+            (0, 0) => (orig_w, orig_h),
+            (w, 0) => {
+                let h = (orig_h as f64 * (w as f64 / orig_w as f64)).round() as u32;
+                (w, h)
+            }
+            (0, h) => {
+                let w = (orig_w as f64 * (h as f64 / orig_h as f64)).round() as u32;
+                (w, h)
+            }
+            (w, h) => (w, h),
+        };
+        super::validate_raster_dimensions(target_w, target_h)?;
+        let resized_img = if target_w != orig_w || target_h != orig_h {
+            image::imageops::resize(
+                &img,
+                target_w,
+                target_h,
+                image::imageops::FilterType::Lanczos3,
+            )
+        } else {
+            img
+        };
+
+        let cached = Arc::new(CachedGicImage::from_rgb(resized_img));
+        if let Ok(mut cache) = global_gic_cache().write() {
+            cache.insert_with_limits(
+                key,
+                Arc::clone(&cached),
+                GIC_CACHE_MAX_ENTRIES,
+                GIC_CACHE_MAX_BYTES,
+            );
+        }
+        Ok(cached)
+    }
 }
 
 impl ZplForgeBackend for PngBackend {
     fn setup_page(&mut self, width: f64, height: f64, resolution: f32) {
         let w = (width as u32).min(super::MAX_IMAGE_DIMENSION);
         let h = (height as u32).min(super::MAX_IMAGE_DIMENSION);
-        self.canvas = ImageBuffer::from_pixel(w, h, Rgb([255, 255, 255]));
+        match &mut self.canvas {
+            Canvas::Gray(img) if img.width() == w && img.height() == h => {
+                if !self.cleared {
+                    img.as_mut().fill(255);
+                }
+            }
+            _ => {
+                self.canvas = Canvas::Gray(ImageBuffer::from_pixel(w, h, Luma([255])));
+            }
+        }
+        self.initialized = true;
+        self.cleared = false;
+        self.has_color = false;
         self.resolution = if resolution.is_finite() && resolution > 0.0 {
             resolution
         } else {
             203.0
         };
+    }
+
+    fn reset(&mut self) {
+        match &mut self.canvas {
+            Canvas::Gray(img) => {
+                img.as_mut().fill(255);
+                self.cleared = true;
+            }
+            Canvas::Rgb(_) => {
+                // Drop the 3x RGB buffer so the next monochrome label starts as Gray (L8).
+                self.canvas = Canvas::empty();
+                self.cleared = false;
+            }
+        }
+        self.initialized = false;
+        self.has_color = false;
+        self.resolution = 203.0;
     }
 
     fn new_page(&mut self) -> ZplResult<()> {
@@ -359,8 +689,8 @@ impl ZplForgeBackend for PngBackend {
         ))
     }
 
-    fn setup_font_manager(&mut self, font_manager: &FontManager) {
-        self.font_manager = Some(Arc::new(font_manager.clone()));
+    fn setup_font_manager(&mut self, font_manager: Arc<FontManager>) {
+        self.font_manager = Some(font_manager);
     }
 
     fn draw_text(
@@ -381,14 +711,17 @@ impl ZplForgeBackend for PngBackend {
         }
         super::validate_raster_dimensions(width.unwrap_or(1).max(1), height.unwrap_or(1).max(1))?;
 
+        if !reverse_print {
+            self.ensure_color(text_color.0);
+        }
+
         let fm = self
             .font_manager
             .as_ref()
             .ok_or_else(|| ZplError::FontError("Font manager not initialized".into()))?;
-        let (font_arc, layout) = fm
+        let (font_ref, layout) = fm
             .text_layout(font, height, width)
             .ok_or_else(|| ZplError::FontError(format!("Font not found: {}", font)))?;
-        let font_data = font_arc.clone();
         let scale = layout.px;
         if !scale.x.is_finite()
             || !scale.y.is_finite()
@@ -401,9 +734,11 @@ impl ZplForgeBackend for PngBackend {
             return Err(ZplError::FontError("Invalid text layout dimensions".into()));
         }
 
+        // Reuse a single layout and scaled font handle for metrics, width, and drawing.
+        let scaled = font_ref.as_scaled(scale);
         // imageproc places the baseline at `y + ascent`; shift so capital
         // letters start exactly at the ZPL cell top (Zebra behavior).
-        let ascent = font_data.as_scaled(scale).ascent();
+        let ascent = scaled.ascent();
         let offset = (layout.baseline - ascent).round();
         if !offset.is_finite() || offset.abs() > super::MAX_IMAGE_DIMENSION as f32 {
             return Err(ZplError::FontError(
@@ -413,14 +748,14 @@ impl ZplForgeBackend for PngBackend {
         let y_offset = offset as i32;
         let text = crate::engine::font::normalize_font_text(font, text);
         let text = text.as_ref();
-        let text_w = self.get_text_width(text, font, height, width).max(1);
+        let text_w = measure_text_width_scaled(font_ref, &scaled, text).max(1);
         let font_h = (layout.cell_h.ceil() as u32).max(1);
         super::validate_raster_dimensions(text_w, font_h)?;
 
         // Ink can rise above the cap line and descend below the character cell.
         // Keep that padding in the mask, then compensate at the blit anchor.
         let top_pad = (-y_offset).max(0) as u32;
-        let descent = font_data.as_scaled(scale).descent();
+        let descent = scaled.descent();
         let ink_bottom = (layout.baseline - descent).ceil();
         if !ink_bottom.is_finite() || ink_bottom.abs() > 2.0 * super::MAX_IMAGE_DIMENSION as f32 {
             return Err(ZplError::FontError(
@@ -439,68 +774,123 @@ impl ZplForgeBackend for PngBackend {
             let draw_y = (y as i32)
                 .checked_add(y_offset)
                 .ok_or_else(|| ZplError::FontError("Text coordinates overflow".into()))?;
-            draw_text_mut(
-                &mut self.canvas,
-                text_color,
-                x as i32,
-                draw_y,
-                scale,
-                &font_data,
-                text,
-            );
+            match &mut self.canvas {
+                Canvas::Gray(img) => draw_text_mut(
+                    img,
+                    Luma([text_color.0[0]]),
+                    x as i32,
+                    draw_y,
+                    scale,
+                    font_ref,
+                    text,
+                ),
+                Canvas::Rgb(img) => {
+                    draw_text_mut(img, text_color, x as i32, draw_y, scale, font_ref, text)
+                }
+            }
             return Ok(());
         }
 
-        // Keep RGB constant under transparent pixels so coverage blending does
-        // not multiply an already coverage-weighted color a second time.
-        let mut tmp = RgbaImage::from_pixel(
-            text_w,
-            temp_h,
-            Rgba([text_color.0[0], text_color.0[1], text_color.0[2], 0]),
-        );
-        let text_rgba = Rgba([text_color.0[0], text_color.0[1], text_color.0[2], 255]);
-        draw_text_mut(
-            &mut tmp,
-            text_rgba,
-            0,
-            y_offset + top_pad as i32,
-            scale,
-            &font_data,
-            text,
-        );
+        match &mut self.canvas {
+            Canvas::Gray(img) => {
+                // Keep luma constant under transparent pixels so coverage blending
+                // does not multiply an already coverage-weighted value a second time.
+                let fg_luma = text_color.0[0];
+                let mut tmp = ImageBuffer::from_pixel(text_w, temp_h, LumaA([fg_luma, 0]));
+                draw_text_mut(
+                    &mut tmp,
+                    LumaA([fg_luma, 255]),
+                    0,
+                    y_offset + top_pad as i32,
+                    scale,
+                    font_ref,
+                    text,
+                );
 
-        // Only padding landing on the low-index side displaces the cell origin.
-        let (rotated, pad_x, pad_y) = match orientation {
-            // 90° cw: bottom padding lands on the left.
-            'R' => (rotate90(&tmp), bottom_pad, 0),
-            // 180°: bottom padding lands on top.
-            'I' => (rotate180(&tmp), 0, bottom_pad),
-            // 270° cw: top padding lands on the left.
-            'B' => (rotate270(&tmp), top_pad, 0),
-            _ => (tmp, 0, top_pad),
-        };
+                // Only padding landing on the low-index side displaces the cell origin.
+                let (rotated, pad_x, pad_y) = match orientation {
+                    'R' => (rotate90(&tmp), bottom_pad, 0),
+                    'I' => (rotate180(&tmp), 0, bottom_pad),
+                    'B' => (rotate270(&tmp), top_pad, 0),
+                    _ => (tmp, 0, top_pad),
+                };
 
-        let (cw, ch) = self.canvas.dimensions();
-        for (sx, sy, p) in rotated.enumerate_pixels() {
-            let alpha = u32::from(p.0[3]);
-            if alpha == 0 {
-                continue;
+                let (cw, ch) = img.dimensions();
+                for (sx, sy, p) in rotated.enumerate_pixels() {
+                    let alpha = u32::from(p.0[1]);
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let dx = i64::from(x) + i64::from(sx) - i64::from(pad_x);
+                    let dy = i64::from(y) + i64::from(sy) - i64::from(pad_y);
+                    if (0..i64::from(cw)).contains(&dx) && (0..i64::from(ch)).contains(&dy) {
+                        let pixel = &mut img[(dx as u32, dy as u32)].0[0];
+                        let background = *pixel;
+                        let foreground = if reverse_print {
+                            background ^ 255
+                        } else {
+                            p.0[0]
+                        };
+                        *pixel = ((u32::from(background) * (255 - alpha)
+                            + u32::from(foreground) * alpha
+                            + 127)
+                            / 255) as u8;
+                    }
+                }
             }
-            let dx = i64::from(x) + i64::from(sx) - i64::from(pad_x);
-            let dy = i64::from(y) + i64::from(sy) - i64::from(pad_y);
-            if (0..i64::from(cw)).contains(&dx) && (0..i64::from(ch)).contains(&dy) {
-                let pixel = &mut self.canvas[(dx as u32, dy as u32)];
-                for channel in 0..3 {
-                    let background = pixel.0[channel];
-                    let foreground = if reverse_print {
-                        background ^ 255
-                    } else {
-                        p.0[channel]
-                    };
-                    pixel.0[channel] = ((u32::from(background) * (255 - alpha)
-                        + u32::from(foreground) * alpha
-                        + 127)
-                        / 255) as u8;
+            Canvas::Rgb(img) => {
+                // Keep RGB constant under transparent pixels so coverage blending does
+                // not multiply an already coverage-weighted color a second time.
+                let mut tmp = RgbaImage::from_pixel(
+                    text_w,
+                    temp_h,
+                    Rgba([text_color.0[0], text_color.0[1], text_color.0[2], 0]),
+                );
+                let text_rgba = Rgba([text_color.0[0], text_color.0[1], text_color.0[2], 255]);
+                draw_text_mut(
+                    &mut tmp,
+                    text_rgba,
+                    0,
+                    y_offset + top_pad as i32,
+                    scale,
+                    font_ref,
+                    text,
+                );
+
+                // Only padding landing on the low-index side displaces the cell origin.
+                let (rotated, pad_x, pad_y) = match orientation {
+                    // 90° cw: bottom padding lands on the left.
+                    'R' => (rotate90(&tmp), bottom_pad, 0),
+                    // 180°: bottom padding lands on top.
+                    'I' => (rotate180(&tmp), 0, bottom_pad),
+                    // 270° cw: top padding lands on the left.
+                    'B' => (rotate270(&tmp), top_pad, 0),
+                    _ => (tmp, 0, top_pad),
+                };
+
+                let (cw, ch) = img.dimensions();
+                for (sx, sy, p) in rotated.enumerate_pixels() {
+                    let alpha = u32::from(p.0[3]);
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let dx = i64::from(x) + i64::from(sx) - i64::from(pad_x);
+                    let dy = i64::from(y) + i64::from(sy) - i64::from(pad_y);
+                    if (0..i64::from(cw)).contains(&dx) && (0..i64::from(ch)).contains(&dy) {
+                        let pixel = &mut img[(dx as u32, dy as u32)];
+                        for channel in 0..3 {
+                            let background = pixel.0[channel];
+                            let foreground = if reverse_print {
+                                background ^ 255
+                            } else {
+                                p.0[channel]
+                            };
+                            pixel.0[channel] = ((u32::from(background) * (255 - alpha)
+                                + u32::from(foreground) * alpha
+                                + 127)
+                                / 255) as u8;
+                        }
+                    }
                 }
             }
         }
@@ -530,6 +920,9 @@ impl ZplForgeBackend for PngBackend {
         else {
             return Ok(());
         };
+        if !reverse_print {
+            self.ensure_color(draw_color.0);
+        }
 
         // Compare before doubling: an oversized thickness simply fills the box.
         let has_inner = t < w.div_ceil(2) && t < h.div_ceil(2);
@@ -659,39 +1052,93 @@ impl ZplForgeBackend for PngBackend {
                 data.len()
             )));
         }
+        Self::validate_draw_bounds(x, y, width, height)?;
         let row_bytes = width.div_ceil(8) as usize;
-        let draw_op = |img: &mut RgbImage, px: i32, py: i32| {
-            let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+        let (cw, ch) = self.canvas.dimensions();
+        let (cw_i, ch_i) = (i64::from(cw), i64::from(ch));
+        let (px0, py0) = (i64::from(x), i64::from(y));
 
-            for (row_idx, row_data) in data.chunks(row_bytes).enumerate() {
-                let dy = py + row_idx as i32;
-                if dy < 0 || dy >= img_h || row_idx as u32 >= height {
-                    continue;
-                }
-
-                for (byte_idx, &byte) in row_data.iter().enumerate() {
-                    if byte == 0 {
+        match &mut self.canvas {
+            Canvas::Gray(img) => {
+                let stride = cw as usize;
+                let buf = img.as_mut();
+                for (row_idx, row_data) in data.chunks(row_bytes).enumerate() {
+                    if row_idx as u32 >= height {
+                        break;
+                    }
+                    let dy = py0 + row_idx as i64;
+                    if dy < 0 || dy >= ch_i {
                         continue;
                     }
-                    let base_x = px + (byte_idx as i32 * 8);
-                    for bit_idx in 0..8 {
-                        let col_idx = byte_idx as u32 * 8 + bit_idx;
-                        if col_idx >= width {
+                    let row_off = dy as usize * stride;
+                    for (byte_idx, &byte) in row_data.iter().enumerate() {
+                        if byte == 0 {
+                            continue;
+                        }
+                        let base_x = px0 + (byte_idx as i64 * 8);
+                        if base_x >= cw_i {
                             break;
                         }
-
-                        if (byte & (0x80 >> bit_idx)) != 0 {
-                            let dx = base_x + bit_idx as i32;
-                            if dx >= 0 && dx < img_w {
-                                img[(dx as u32, dy as u32)] = Rgb([0, 0, 0]);
+                        for bit_idx in 0..8u32 {
+                            if byte_idx as u32 * 8 + bit_idx >= width {
+                                break;
+                            }
+                            if (byte & (0x80 >> bit_idx)) != 0 {
+                                let dx = base_x + i64::from(bit_idx);
+                                if dx >= 0 && dx < cw_i {
+                                    let p = &mut buf[row_off + dx as usize];
+                                    if reverse_print {
+                                        *p ^= 255;
+                                    } else {
+                                        *p = 0;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        };
-
-        self.draw_wrapper(x, y, width, height, reverse_print, draw_op)
+            Canvas::Rgb(img) => {
+                for (row_idx, row_data) in data.chunks(row_bytes).enumerate() {
+                    if row_idx as u32 >= height {
+                        break;
+                    }
+                    let dy = py0 + row_idx as i64;
+                    if dy < 0 || dy >= ch_i {
+                        continue;
+                    }
+                    let dy_u = dy as u32;
+                    for (byte_idx, &byte) in row_data.iter().enumerate() {
+                        if byte == 0 {
+                            continue;
+                        }
+                        let base_x = px0 + (byte_idx as i64 * 8);
+                        if base_x >= cw_i {
+                            break;
+                        }
+                        for bit_idx in 0..8u32 {
+                            if byte_idx as u32 * 8 + bit_idx >= width {
+                                break;
+                            }
+                            if (byte & (0x80 >> bit_idx)) != 0 {
+                                let dx = base_x + i64::from(bit_idx);
+                                if dx >= 0 && dx < cw_i {
+                                    let pixel = &mut img[(dx as u32, dy_u)];
+                                    if reverse_print {
+                                        pixel.0[0] ^= 255;
+                                        pixel.0[1] ^= 255;
+                                        pixel.0[2] ^= 255;
+                                    } else {
+                                        *pixel = Rgb([0, 0, 0]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn draw_graphic_image_custom(
@@ -703,35 +1150,34 @@ impl ZplForgeBackend for PngBackend {
         data: &str,
     ) -> ZplResult<()> {
         super::validate_raster_dimensions(width.max(1), height.max(1))?;
-        let img = super::decode_color_image(data)?;
-        let (orig_w, orig_h) = img.dimensions();
-        super::validate_raster_dimensions(orig_w, orig_h)?;
-        let (target_w, target_h) = match (width, height) {
-            (0, 0) => (orig_w, orig_h),
-            (w, 0) => {
-                let h = (orig_h as f64 * (w as f64 / orig_w as f64)).round() as u32;
-                (w, h)
+        let cached = Self::decode_resize_gic_cached(data, width, height)?;
+        match cached.as_ref() {
+            CachedGicImage::Gray(src) => match &mut self.canvas {
+                Canvas::Gray(dst) => overlay(dst, src, x as i64, y as i64),
+                Canvas::Rgb(dst) => {
+                    let (sw, sh) = src.dimensions();
+                    let (cw, ch) = dst.dimensions();
+                    for sy in 0..sh {
+                        let dy = y as i64 + sy as i64;
+                        if dy < 0 || dy >= ch as i64 {
+                            continue;
+                        }
+                        for sx in 0..sw {
+                            let dx = x as i64 + sx as i64;
+                            if dx < 0 || dx >= cw as i64 {
+                                continue;
+                            }
+                            let l = src[(sx, sy)].0[0];
+                            dst[(dx as u32, dy as u32)] = Rgb([l, l, l]);
+                        }
+                    }
+                }
+            },
+            CachedGicImage::Rgb(src) => {
+                let dst = self.promote_to_rgb();
+                overlay(dst, src, x as i64, y as i64);
             }
-            (0, h) => {
-                let w = (orig_w as f64 * (h as f64 / orig_h as f64)).round() as u32;
-                (w, h)
-            }
-            (w, h) => (w, h),
-        };
-
-        super::validate_raster_dimensions(target_w, target_h)?;
-        let resized_img = if target_w != orig_w || target_h != orig_h {
-            image::imageops::resize(
-                &img,
-                target_w,
-                target_h,
-                image::imageops::FilterType::Lanczos3,
-            )
-        } else {
-            img
-        };
-
-        overlay(&mut self.canvas, &resized_img, x as i64, y as i64);
+        }
         Ok(())
     }
 
@@ -1293,6 +1739,9 @@ impl ZplForgeBackend for PngBackend {
         else {
             return Ok(());
         };
+        if !reverse_print {
+            self.ensure_color(draw_color.0);
+        }
 
         let w = max(width, 1);
         let h = max(height, 1);
@@ -1329,11 +1778,18 @@ impl ZplForgeBackend for PngBackend {
     }
 
     fn finalize(&mut self) -> ZplResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        let mut cursor = std::io::Cursor::new(&mut bytes);
-        self.canvas
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| ZplError::BackendError(format!("Failed to write PNG: {}", e)))?;
+        let (w, h) = self.canvas.dimensions();
+        let cap = ((w as usize).saturating_mul(h as usize) / 8).max(4096);
+        let mut bytes = Vec::with_capacity(cap);
+        let encoder = PngEncoder::new_with_quality(&mut bytes, self.compression, self.filter);
+        match &self.canvas {
+            Canvas::Gray(img) => encoder
+                .write_image(img.as_raw(), w, h, ExtendedColorType::L8)
+                .map_err(|e| ZplError::BackendError(format!("Failed to write PNG: {e}")))?,
+            Canvas::Rgb(img) => encoder
+                .write_image(img.as_raw(), w, h, ExtendedColorType::Rgb8)
+                .map_err(|e| ZplError::BackendError(format!("Failed to write PNG: {e}")))?,
+        }
         Ok(bytes)
     }
 }
@@ -1347,7 +1803,10 @@ impl PngBackend {
         if reverse_print {
             self.invert_rect(rect);
         } else {
-            draw_filled_rect_mut(&mut self.canvas, rect, Rgb([0, 0, 0]));
+            match &mut self.canvas {
+                Canvas::Gray(img) => draw_filled_rect_mut(img, rect, Luma([0])),
+                Canvas::Rgb(img) => draw_filled_rect_mut(img, rect, Rgb([0, 0, 0])),
+            }
         }
     }
 
@@ -2142,7 +2601,7 @@ mod tests {
     fn new_canvas(w: u32, h: u32) -> PngBackend {
         let mut backend = PngBackend::new();
         backend.setup_page(w as f64, h as f64, 203.0);
-        backend.setup_font_manager(&FontManager::default());
+        backend.setup_font_manager(FontManager::shared_default());
         backend
     }
 
@@ -2168,10 +2627,10 @@ mod tests {
         b.draw_graphic_ellipse(10, 60, 61, 41, 3, 'B', None, false)
             .unwrap();
 
-        assert_eq!(b.canvas[(10, 10)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(30, 30)].0, [255, 0, 0]); // box interior untouched
-        assert_eq!(b.canvas[(80, 30)].0, [255, 0, 0]); // circle interior untouched
-        assert_eq!(b.canvas[(40, 80)].0, [255, 0, 0]); // ellipse interior untouched
+        assert_eq!(b.canvas.pixel_rgb(10, 10), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(30, 30), [255, 0, 0]); // box interior untouched
+        assert_eq!(b.canvas.pixel_rgb(80, 30), [255, 0, 0]); // circle interior untouched
+        assert_eq!(b.canvas.pixel_rgb(40, 80), [255, 0, 0]); // ellipse interior untouched
     }
 
     #[test]
@@ -2181,16 +2640,16 @@ mod tests {
         b.draw_graphic_box(10, 10, 0, 40, 5, 'B', None, 0, false)
             .unwrap();
         for dx in 0..5 {
-            assert_eq!(b.canvas[(10 + dx, 25)].0, [0, 0, 0]);
+            assert_eq!(b.canvas.pixel_rgb(10 + dx, 25), [0, 0, 0]);
         }
-        assert_eq!(b.canvas[(15, 25)].0, [255, 255, 255]);
+        assert_eq!(b.canvas.pixel_rgb(15, 25), [255, 255, 255]);
 
         // Rounding=8 on 40x40 square gives radius=20 (corners cut off).
         let mut r = new_canvas(60, 60);
         r.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 8, false)
             .unwrap();
-        assert_eq!(r.canvas[(10, 10)].0, [255, 255, 255]);
-        assert_eq!(r.canvas[(30, 10)].0, [0, 0, 0]);
+        assert_eq!(r.canvas.pixel_rgb(10, 10), [255, 255, 255]);
+        assert_eq!(r.canvas.pixel_rgb(30, 10), [0, 0, 0]);
     }
 
     #[test]
@@ -2200,19 +2659,19 @@ mod tests {
             .unwrap();
         b.draw_graphic_box(5, 5, 30, 30, 3, 'W', None, 0, false)
             .unwrap();
-        assert_eq!(b.canvas[(5, 5)].0, [255, 255, 255]);
-        assert_eq!(b.canvas[(20, 20)].0, [0, 255, 0]);
+        assert_eq!(b.canvas.pixel_rgb(5, 5), [255, 255, 255]);
+        assert_eq!(b.canvas.pixel_rgb(20, 20), [0, 255, 0]);
 
         // White + ^FR must not invert the interior black.
         b.draw_graphic_box(40, 5, 30, 30, 3, 'W', None, 0, true)
             .unwrap();
-        assert_eq!(b.canvas[(55, 20)].0, [0, 255, 0]);
+        assert_eq!(b.canvas.pixel_rgb(55, 20), [0, 255, 0]);
         b.draw_graphic_circle(5, 40, 15, 3, 'W', None, false)
             .unwrap();
-        assert_eq!(b.canvas[(20, 55)].0, [0, 255, 0]);
+        assert_eq!(b.canvas.pixel_rgb(20, 55), [0, 255, 0]);
         b.draw_graphic_ellipse(40, 40, 30, 20, 3, 'W', None, false)
             .unwrap();
-        assert_eq!(b.canvas[(55, 50)].0, [0, 255, 0]);
+        assert_eq!(b.canvas.pixel_rgb(55, 50), [0, 255, 0]);
     }
 
     #[test]
@@ -2277,14 +2736,14 @@ mod tests {
         // First data bar (index 1, after frame bar): '1' = 00011 -> short bar.
         assert_eq!(bars[1].height, PostalBarHeight::Half);
         let y_r = 10 + (bars[1].x_modules * 2.0).round() as u32;
-        assert_eq!(br.canvas[(10, y_r)].0, [0, 0, 0]); // left edge black in 'R'
-        assert_eq!(br.canvas[(10 + 39, y_r)].0, [255, 255, 255]); // right edge white in 'R'
+        assert_eq!(br.canvas.pixel_rgb(10, y_r), [0, 0, 0]); // left edge black in 'R'
+        assert_eq!(br.canvas.pixel_rgb(10 + 39, y_r), [255, 255, 255]); // right edge white in 'R'
 
         let full_w = (total_width_modules * 2.0).ceil() as u32;
         let lx = (bars[1].x_modules * 2.0).round() as u32;
         let y_b = 10 + (full_w - lx - 2);
-        assert_eq!(bb.canvas[(10, y_b)].0, [255, 255, 255]); // left edge white in 'B'
-        assert_eq!(bb.canvas[(10 + 39, y_b)].0, [0, 0, 0]); // right edge black in 'B'
+        assert_eq!(bb.canvas.pixel_rgb(10, y_b), [255, 255, 255]); // left edge white in 'B'
+        assert_eq!(bb.canvas.pixel_rgb(10 + 39, y_b), [0, 0, 0]); // right edge black in 'B'
     }
 
     #[test]
@@ -2303,13 +2762,13 @@ mod tests {
         b.render_encoded_barcode(5, 6, 'N', 3, 2, 2, 3, &encoded, false)
             .unwrap();
         // Run (0..3, row 0) -> x in 5..11, y in 6..9.
-        assert_eq!(b.canvas[(5, 6)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(10, 8)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(11, 6)].0, [255, 255, 255]);
+        assert_eq!(b.canvas.pixel_rgb(5, 6), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(10, 8), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(11, 6), [255, 255, 255]);
         // Run (4..6, row 1) -> x in 13..17, y in 9..12.
-        assert_eq!(b.canvas[(13, 9)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(16, 11)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(12, 9)].0, [255, 255, 255]);
+        assert_eq!(b.canvas.pixel_rgb(13, 9), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(16, 11), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(12, 9), [255, 255, 255]);
     }
 
     #[test]
@@ -2345,10 +2804,10 @@ mod tests {
         b.render_encoded_barcode(10, 10, 'N', 2, 2, 2, 2, &encoded, false)
             .unwrap();
         // Row 0: x 10..14, y 10..16; Row 1: x 14..20, y 18..22; gap y 16..18 white.
-        assert_eq!(b.canvas[(10, 10)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(10, 16)].0, [255, 255, 255]);
-        assert_eq!(b.canvas[(14, 18)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(19, 21)].0, [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(10, 10), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(10, 16), [255, 255, 255]);
+        assert_eq!(b.canvas.pixel_rgb(14, 18), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(19, 21), [0, 0, 0]);
     }
 
     #[test]
@@ -2363,7 +2822,10 @@ mod tests {
         let mut b = new_canvas(260, 260);
         b.render_encoded_barcode(10, 10, 'N', 1, 1, 1, 1, &encoded, false)
             .unwrap();
-        let black_count = b.canvas.pixels().filter(|p| p.0 == [0, 0, 0]).count();
+        let black_count = match &b.canvas {
+            Canvas::Gray(img) => img.pixels().filter(|p| p.0[0] == 0).count(),
+            Canvas::Rgb(img) => img.pixels().filter(|p| p.0 == [0, 0, 0]).count(),
+        };
         // 3 rings at 203 DPI (~833 px) + 2 hex cells (~75 px).
         assert!(
             black_count > 800,
@@ -2375,32 +2837,41 @@ mod tests {
         let hex_r = pitch_x / 3.0_f32.sqrt();
         // Even row 0 col 0 center is at 0.5 * pitch_x; odd row 1 col 0 shifts to 1.0 * pitch_x.
         assert_eq!(
-            b.canvas[((10.0 + 0.5 * pitch_x) as u32, (10.0 + hex_r) as u32)].0,
+            b.canvas
+                .pixel_rgb((10.0 + 0.5 * pitch_x) as u32, (10.0 + hex_r) as u32),
             [0, 0, 0]
         );
         assert_eq!(
-            b.canvas[(
+            b.canvas.pixel_rgb(
                 (10.0 + 1.0 * pitch_x) as u32,
                 (10.0 + pitch_y + hex_r) as u32
-            )]
-                .0,
+            ),
             [0, 0, 0]
         );
         // Bullseye center at row 16, col 14.5 is light inside ring 1.
         let cx = (10.0 + 14.5 * pitch_x) as u32;
         let cy = (10.0 + 16.0 * pitch_y + hex_r) as u32;
-        assert_eq!(b.canvas[(cx, cy)].0, [255, 255, 255]);
-        assert_eq!(b.canvas[(cx + (0.75 * pitch_x) as u32, cy)].0, [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(cx, cy), [255, 255, 255]);
         assert_eq!(
-            b.canvas[(cx + (1.25 * pitch_x) as u32, cy)].0,
+            b.canvas.pixel_rgb(cx + (0.75 * pitch_x) as u32, cy),
+            [0, 0, 0]
+        );
+        assert_eq!(
+            b.canvas.pixel_rgb(cx + (1.25 * pitch_x) as u32, cy),
             [255, 255, 255]
         );
-        assert_eq!(b.canvas[(cx + (1.75 * pitch_x) as u32, cy)].0, [0, 0, 0]);
         assert_eq!(
-            b.canvas[(cx + (2.25 * pitch_x) as u32, cy)].0,
+            b.canvas.pixel_rgb(cx + (1.75 * pitch_x) as u32, cy),
+            [0, 0, 0]
+        );
+        assert_eq!(
+            b.canvas.pixel_rgb(cx + (2.25 * pitch_x) as u32, cy),
             [255, 255, 255]
         );
-        assert_eq!(b.canvas[(cx + (2.75 * pitch_x) as u32, cy)].0, [0, 0, 0]);
+        assert_eq!(
+            b.canvas.pixel_rgb(cx + (2.75 * pitch_x) as u32, cy),
+            [0, 0, 0]
+        );
 
         // Reverse print XORs onto a solid black box -> ring pixels become white.
         let mut rev = new_canvas(260, 260);
@@ -2408,9 +2879,9 @@ mod tests {
             .unwrap();
         rev.render_encoded_barcode(10, 10, 'N', 1, 1, 1, 1, &encoded, true)
             .unwrap();
-        assert_eq!(rev.canvas[(cx, cy)].0, [0, 0, 0]);
+        assert_eq!(rev.canvas.pixel_rgb(cx, cy), [0, 0, 0]);
         assert_eq!(
-            rev.canvas[(cx + (0.75 * pitch_x) as u32, cy)].0,
+            rev.canvas.pixel_rgb(cx + (0.75 * pitch_x) as u32, cy),
             [255, 255, 255]
         );
     }
@@ -2423,17 +2894,17 @@ mod tests {
         let (_, text_h, _, gap) = crate::engine::font::interpretation_metrics(2);
         // Nothing drawn above y=20 (never saturating_sub above ^FO).
         assert!(
-            (0..20).all(|py| (0..300).all(|px| b.canvas[(px, py)].0 == [255, 255, 255])),
+            (0..20).all(|py| (0..300).all(|px| b.canvas.pixel_rgb(px, py) == [255, 255, 255])),
             "HRI above must not paint above y=20"
         );
         // HRI ink lives in [20, 20 + text_h).
-        let hri_ink =
-            (20..20 + text_h).any(|py| (10..290).any(|px| b.canvas[(px, py)].0 != [255, 255, 255]));
+        let hri_ink = (20..20 + text_h)
+            .any(|py| (10..290).any(|px| b.canvas.pixel_rgb(px, py) != [255, 255, 255]));
         assert!(hri_ink, "expected HRI ink anchored at y=20");
         // Bars start at y = 20 + text_h + gap.
         let bar_y = 20 + text_h + gap;
-        assert_eq!(b.canvas[(10, bar_y)].0, [0, 0, 0]);
-        assert_eq!(b.canvas[(10, bar_y - 1)].0, [255, 255, 255]);
+        assert_eq!(b.canvas.pixel_rgb(10, bar_y), [0, 0, 0]);
+        assert_eq!(b.canvas.pixel_rgb(10, bar_y - 1), [255, 255, 255]);
     }
 
     #[test]
@@ -2444,12 +2915,214 @@ mod tests {
         let (_, text_h, _, gap) = crate::engine::font::interpretation_metrics(2);
         // Under 'R' (90 deg CW) with HRI below, bars sit on the right [20+gap+text_h, ...)
         // and rotated HRI sits on the left [20, 20+text_h).
-        let hri_ink =
-            (20..20 + text_h).any(|px| (20..380).any(|py| b.canvas[(px, py)].0 != [255, 255, 255]));
+        let hri_ink = (20..20 + text_h)
+            .any(|px| (20..380).any(|py| b.canvas.pixel_rgb(px, py) != [255, 255, 255]));
         let bar_x = 20 + text_h + gap;
-        let bar_ink =
-            (bar_x..bar_x + 50).any(|px| (20..380).any(|py| b.canvas[(px, py)].0 == [0, 0, 0]));
+        let bar_ink = (bar_x..bar_x + 50)
+            .any(|px| (20..380).any(|py| b.canvas.pixel_rgb(px, py) == [0, 0, 0]));
         assert!(hri_ink, "expected rotated HRI ink on left side for 'R'");
         assert!(bar_ink, "expected rotated bar ink shifted right for 'R'");
+    }
+
+    fn encode_png_b64(img: &RgbImage) -> String {
+        use base64::{Engine as _, engine::general_purpose};
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        general_purpose::STANDARD.encode(buf)
+    }
+
+    fn png_color_type(bytes: &[u8]) -> u8 {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        // IHDR starts at byte 8 (len 4, "IHDR" 4, width 4, height 4, bit_depth 1, color_type 1).
+        bytes[25]
+    }
+
+    #[test]
+    fn monochrome_label_stays_gray_and_emits_l8_png() {
+        let mut b = new_canvas(160, 120);
+        b.draw_graphic_box(10, 10, 60, 40, 3, 'B', None, 0, false)
+            .unwrap();
+        b.draw_text(15, 60, '0', Some(24), None, 'N', "MONO", false, None)
+            .unwrap();
+        // Grayscale hex color should keep the canvas monochrome.
+        b.draw_text(
+            15,
+            90,
+            '0',
+            Some(20),
+            None,
+            'N',
+            "GRAY",
+            false,
+            Some("808080".into()),
+        )
+        .unwrap();
+        // Grayscale ^GIC image should also stay monochrome.
+        let gray_logo = ImageBuffer::from_pixel(4, 4, Rgb([64, 64, 64]));
+        b.draw_graphic_image_custom(100, 10, 0, 0, &encode_png_b64(&gray_logo))
+            .unwrap();
+
+        assert!(matches!(b.canvas, Canvas::Gray(_)));
+        assert!(!b.has_color);
+        let png = b.finalize().unwrap();
+        assert_eq!(png_color_type(&png), 0, "expected PNG color type 0 (L8)");
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!(decoded.color(), image::ColorType::L8);
+    }
+
+    #[test]
+    fn custom_color_text_and_gic_promote_to_rgb8_png() {
+        // Non-gray ^GTC promotes Canvas::Gray -> Canvas::Rgb.
+        let mut b_text = new_canvas(120, 80);
+        assert!(matches!(b_text.canvas, Canvas::Gray(_)));
+        b_text
+            .draw_text(
+                10,
+                10,
+                '0',
+                Some(24),
+                None,
+                'N',
+                "RED",
+                false,
+                Some("#FF0000".into()),
+            )
+            .unwrap();
+        assert!(matches!(b_text.canvas, Canvas::Rgb(_)));
+        assert!(b_text.has_color);
+        let png_text = b_text.finalize().unwrap();
+        assert_eq!(
+            png_color_type(&png_text),
+            2,
+            "expected PNG color type 2 (RGB8)"
+        );
+
+        // Non-gray ^GIC promotes Canvas::Gray -> Canvas::Rgb.
+        let mut b_img = new_canvas(80, 80);
+        assert!(matches!(b_img.canvas, Canvas::Gray(_)));
+        let color_logo = ImageBuffer::from_pixel(4, 4, Rgb([0, 128, 255]));
+        b_img
+            .draw_graphic_image_custom(10, 10, 0, 0, &encode_png_b64(&color_logo))
+            .unwrap();
+        assert!(matches!(b_img.canvas, Canvas::Rgb(_)));
+        assert_eq!(b_img.canvas.pixel_rgb(11, 11), [0, 128, 255]);
+        let png_img = b_img.finalize().unwrap();
+        assert_eq!(
+            png_color_type(&png_img),
+            2,
+            "expected PNG color type 2 (RGB8)"
+        );
+    }
+
+    #[test]
+    fn compression_and_fast_preset_produce_valid_png() {
+        let render = |backend: PngBackend| -> Vec<u8> {
+            let mut b = backend;
+            b.setup_page(240.0, 160.0, 203.0);
+            b.setup_font_manager(FontManager::shared_default());
+            b.draw_graphic_box(5, 5, 230, 150, 3, 'B', None, 0, false)
+                .unwrap();
+            b.draw_text(20, 20, '0', Some(32), None, 'N', "PRESET TEST", false, None)
+                .unwrap();
+            b.draw_code128(20, 70, 'N', 50, 2, 'Y', 'N', 'N', 'N', "12345678", false)
+                .unwrap();
+            b.finalize().unwrap()
+        };
+
+        let png_best = render(
+            PngBackend::new()
+                .with_compression(CompressionType::Best)
+                .with_filter(FilterType::Adaptive),
+        );
+        let png_fast = render(PngBackend::new().fast());
+
+        let img_best = image::load_from_memory(&png_best).unwrap().to_luma8();
+        let img_fast = image::load_from_memory(&png_fast).unwrap().to_luma8();
+        assert_eq!(img_best.as_raw(), img_fast.as_raw());
+        assert!(png_best.len() <= png_fast.len());
+    }
+
+    #[test]
+    fn reset_reuses_gray_canvas_without_leftover_ink() {
+        let mut b = new_canvas(120, 80);
+        b.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 0, false)
+            .unwrap();
+        let first_png = b.finalize().unwrap();
+        let ptr_before = match &b.canvas {
+            Canvas::Gray(img) => img.as_raw().as_ptr(),
+            Canvas::Rgb(_) => panic!("expected Gray canvas"),
+        };
+
+        b.reset();
+        assert!(!b.initialized);
+        assert!(!b.has_color);
+        assert_eq!(b.resolution, 203.0);
+
+        b.setup_page(120.0, 80.0, 203.0);
+        let ptr_after = match &b.canvas {
+            Canvas::Gray(img) => img.as_raw().as_ptr(),
+            Canvas::Rgb(_) => panic!("expected Gray canvas"),
+        };
+        assert_eq!(
+            ptr_before, ptr_after,
+            "expected buffer reuse without realloc"
+        );
+        assert_eq!(b.canvas.pixel_rgb(20, 20), [255, 255, 255]);
+
+        // Re-drawing the same label produces byte-identical PNG output.
+        b.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 0, false)
+            .unwrap();
+        let second_png = b.finalize().unwrap();
+        assert_eq!(first_png, second_png);
+
+        // After a color label, reset() drops back to Gray so the next monochrome label emits L8.
+        b.draw_graphic_box(0, 0, 10, 10, 10, 'B', Some("FF0000".into()), 0, false)
+            .unwrap();
+        assert!(matches!(b.canvas, Canvas::Rgb(_)));
+        b.reset();
+        b.setup_page(120.0, 80.0, 203.0);
+        assert!(matches!(b.canvas, Canvas::Gray(_)));
+        assert_eq!(png_color_type(&b.finalize().unwrap()), 0);
+    }
+
+    #[test]
+    fn gic_cache_hit_and_byte_budget_eviction() {
+        let logo = ImageBuffer::from_pixel(3, 3, Rgb([12, 34, 56]));
+        let data = encode_png_b64(&logo);
+        let first = PngBackend::decode_resize_gic_cached(&data, 0, 0).unwrap();
+        let second = PngBackend::decode_resize_gic_cached(&data, 0, 0).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated ^GIC decode must return cached Arc"
+        );
+        assert!(matches!(first.as_ref(), CachedGicImage::Rgb(_)));
+
+        // Byte-budget and entry-count cap enforcement.
+        let mut cache = GicCache::new();
+        let k1 = GicCacheKey::compute("one", 2, 2);
+        let k2 = GicCacheKey::compute("two", 2, 2);
+        let k3 = GicCacheKey::compute("three", 2, 2);
+        let k_big = GicCacheKey::compute("big", 4, 4);
+        let small = Arc::new(CachedGicImage::Gray(GrayImage::new(2, 2))); // 4 bytes
+        let big = Arc::new(CachedGicImage::Gray(GrayImage::new(4, 4))); // 16 bytes
+
+        cache.insert_with_limits(k1, Arc::clone(&small), 4, 8);
+        cache.insert_with_limits(k2, Arc::clone(&small), 4, 8);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 8);
+
+        // Touch k1 so k2 becomes the LRU victim.
+        assert!(cache.get(&k1).is_some());
+        cache.insert_with_limits(k3, Arc::clone(&small), 4, 8);
+        assert!(cache.get(&k2).is_none(), "LRU entry should be evicted");
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+        assert_eq!(cache.total_bytes, 8);
+
+        // Oversized entry (> max_bytes) must be skipped without evicting existing entries.
+        cache.insert_with_limits(k_big, big, 4, 8);
+        assert!(cache.get(&k_big).is_none());
+        assert_eq!(cache.entries.len(), 2);
     }
 }

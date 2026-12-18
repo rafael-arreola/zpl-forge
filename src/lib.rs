@@ -65,7 +65,10 @@ pub mod tools;
 
 pub use engine::*;
 pub use error::{ZplError, ZplResult};
-pub use forge::zpl::{MonochromeMode, ZplExportOptions};
+pub use forge::zpl::{
+    DiagnosticKind, DiagnosticSeverity, FnResolver, MissingVariablePolicy, MonochromeMode,
+    VariableResolver, ZplDiagnostic, ZplDocument, ZplExportOptions,
+};
 
 #[cfg(feature = "tracing")]
 pub(crate) const TARGET: &str = "zpl-forge";
@@ -115,7 +118,8 @@ pub fn render_png(zpl: &str) -> ZplResult<Vec<u8>> {
 /// Converts a `zpl-forge` template string (including `{{variables}}` and custom
 /// extensions `^IFC`, `^GIC`, `^GLC`, `^GTC`) into official ZPL II text using default options.
 ///
-/// Unlike [`render_pdf`] and [`render_png`], this does not require label dimensions or DPI.
+/// Retains `&HashMap<String, String>` for seamless type inference with `HashMap::new()` and `.into()`.
+/// For zero-copy resolvers (`&[(&str, &str)]`, `BTreeMap`, `()`, `FnResolver`), use [`to_official_zpl_with`].
 ///
 /// # Errors
 /// Returns [`ZplError::ParseError`] on malformed syntax, [`ZplError::EmptyInput`] if the input
@@ -127,6 +131,18 @@ pub fn to_official_zpl(
     to_official_zpl_with_options(zpl, variables, &ZplExportOptions::default())
 }
 
+/// Converts a `zpl-forge` template string into official ZPL II text using any [`VariableResolver`].
+///
+/// # Errors
+/// Returns [`ZplError::ParseError`] on malformed syntax, [`ZplError::EmptyInput`] if the input
+/// contains no commands, or an image/color error if a custom extension is invalid.
+pub fn to_official_zpl_with<V: VariableResolver + ?Sized>(
+    zpl: &str,
+    variables: &V,
+) -> ZplResult<String> {
+    to_official_zpl_with_options_resolved(zpl, variables, &ZplExportOptions::default())
+}
+
 /// Converts a `zpl-forge` template string into official ZPL II text using custom [`ZplExportOptions`].
 ///
 /// # Errors
@@ -135,6 +151,20 @@ pub fn to_official_zpl(
 pub fn to_official_zpl_with_options(
     zpl: &str,
     variables: &std::collections::HashMap<String, String>,
+    options: &ZplExportOptions,
+) -> ZplResult<String> {
+    to_official_zpl_with_options_resolved(zpl, variables, options)
+}
+
+/// Converts a `zpl-forge` template string into official ZPL II text using any [`VariableResolver`]
+/// and custom [`ZplExportOptions`].
+///
+/// # Errors
+/// Returns [`ZplError::ParseError`] on malformed syntax, [`ZplError::EmptyInput`] if the input
+/// contains no commands, or an image/color error if a custom extension is invalid.
+pub fn to_official_zpl_with_options_resolved<V: VariableResolver + ?Sized>(
+    zpl: &str,
+    variables: &V,
     options: &ZplExportOptions,
 ) -> ZplResult<String> {
     let commands = ast::parse_zpl(zpl)?;

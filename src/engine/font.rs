@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::{ZplError, ZplResult};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -189,6 +191,205 @@ pub(crate) fn interpretation_metrics(module_width: u32) -> (char, u32, u32, u32)
 #[cfg(any(feature = "png", feature = "pdf"))]
 const INTERPRETATION_GAP: u32 = 6;
 
+/// Precomputed SFNT metadata used by the native PDF backend.
+///
+/// Extracted once when a font is registered so PDF generation never re-parses
+/// raw TTF/OTF headers or tables.
+#[cfg(feature = "pdf")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdfFontMeta {
+    /// `true` for OpenType/CFF (`CFF ` table), `false` for TrueType (`glyf`/`loca`).
+    pub is_cff: bool,
+    /// Design units per em from the `head` table.
+    pub units_per_em: u16,
+    /// Typographic ascender in font units (`hhea`).
+    pub ascent: i16,
+    /// Typographic descender in font units (`hhea`).
+    pub descent: i16,
+    /// Capital height in font units (`OS/2.sCapHeight`, falling back to `ascent`).
+    pub cap_height: i16,
+    /// Global font bounding box `[x_min, y_min, x_max, y_max]` in font units (`head`).
+    pub bbox: [i16; 4],
+    /// Italic angle in degrees counterclockwise from vertical (`post`).
+    pub italic_angle: f32,
+    /// PDF FontDescriptor `/Flags` bitfield.
+    pub flags: u32,
+    /// PDF FontDescriptor `/StemV` estimate.
+    pub stem_v: u16,
+    /// Exact byte range of the `CFF ` table inside raw OTF bytes, if present.
+    pub cff_table_range: Option<(usize, usize)>,
+}
+
+#[cfg(feature = "pdf")]
+impl PdfFontMeta {
+    /// Parses SFNT metadata from standalone TrueType or OpenType/CFF1 font bytes.
+    ///
+    /// Returns `None` for collections, CFF2, truncated tables, or unsupported formats.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let header = bytes.get(..12)?;
+        let signature = &header[..4];
+        if !matches!(signature, b"\x00\x01\x00\x00" | b"true" | b"OTTO") {
+            return None;
+        }
+
+        let table_count = u16::from_be_bytes([header[4], header[5]]) as usize;
+        let records_end = 12usize.checked_add(table_count.checked_mul(16)?)?;
+        let records = bytes.get(12..records_end)?;
+
+        let mut head: Option<&[u8]> = None;
+        let mut hhea: Option<&[u8]> = None;
+        let mut os2: Option<&[u8]> = None;
+        let mut post: Option<&[u8]> = None;
+        let mut has_glyf = false;
+        let mut has_loca = false;
+        let mut cff_table_range: Option<(usize, usize)> = None;
+
+        for record in records.as_chunks::<16>().0 {
+            let offset =
+                u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as usize;
+            let length =
+                u32::from_be_bytes([record[12], record[13], record[14], record[15]]) as usize;
+            let end = offset.checked_add(length)?;
+            let table = bytes.get(offset..end)?;
+            match &record[..4] {
+                b"head" => head = Some(table),
+                b"hhea" => hhea = Some(table),
+                b"OS/2" => os2 = Some(table),
+                b"post" => post = Some(table),
+                b"glyf" => has_glyf = true,
+                b"loca" => has_loca = true,
+                b"CFF " => {
+                    if cff_table_range.replace((offset, end)).is_some() {
+                        return None;
+                    }
+                }
+                b"CFF2" => return None,
+                _ => {}
+            }
+        }
+
+        let is_cff = match signature {
+            b"\x00\x01\x00\x00" | b"true" if has_glyf && has_loca && cff_table_range.is_none() => {
+                false
+            }
+            b"OTTO" if !has_glyf && !has_loca && cff_table_range.is_some() => true,
+            _ => return None,
+        };
+
+        let read_i16 = |buf: &[u8], off: usize| -> Option<i16> {
+            Some(i16::from_be_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+        };
+        let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+            Some(u16::from_be_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+        };
+        let read_i32 = |buf: &[u8], off: usize| -> Option<i32> {
+            Some(i32::from_be_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+        };
+        let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+        };
+
+        let head = head?;
+        let units_per_em = read_u16(head, 18)?;
+        if units_per_em == 0 {
+            return None;
+        }
+        let bbox = [
+            read_i16(head, 36)?,
+            read_i16(head, 38)?,
+            read_i16(head, 40)?,
+            read_i16(head, 42)?,
+        ];
+
+        let hhea = hhea?;
+        let ascent = read_i16(hhea, 4)?;
+        let descent = read_i16(hhea, 6)?;
+
+        let (cap_height, weight_class) = if let Some(os2) = os2 {
+            let version = read_u16(os2, 0).unwrap_or(0);
+            let cap = if version >= 2 {
+                read_i16(os2, 88).filter(|&v| v > 0).unwrap_or(ascent)
+            } else {
+                ascent
+            };
+            let weight = read_u16(os2, 4);
+            (cap, weight)
+        } else {
+            (ascent, None)
+        };
+
+        let (italic_angle, is_fixed_pitch) = if let Some(post) = post {
+            let raw_angle = read_i32(post, 4).unwrap_or(0);
+            let angle = raw_angle as f32 / 65536.0;
+            let fixed = read_u32(post, 12).unwrap_or(0) != 0;
+            (angle, fixed)
+        } else {
+            (0.0, false)
+        };
+
+        // Bit 6 (32): Nonsymbolic, bit 1 (1): FixedPitch, bit 7 (64): Italic.
+        let mut flags = 32_u32;
+        if is_fixed_pitch {
+            flags |= 1;
+        }
+        if italic_angle != 0.0 {
+            flags |= 64;
+        }
+
+        let stem_v = match weight_class {
+            Some(w) if (100..=1000).contains(&w) => (50.0 + (w as f32 / 65.0).powi(2))
+                .round()
+                .clamp(1.0, 1000.0) as u16,
+            _ => 80,
+        };
+
+        Some(Self {
+            is_cff,
+            units_per_em,
+            ascent,
+            descent,
+            cap_height,
+            bbox,
+            italic_angle,
+            flags,
+            stem_v,
+            cff_table_range,
+        })
+    }
+}
+
+/// Immutable font entry stored inside [`FontManager`] and shared across renders.
+#[derive(Debug)]
+pub struct FontEntry {
+    /// Raw TTF/OTF bytes: borrowed `'static` for embedded fonts, owned for custom fonts.
+    pub bytes: Cow<'static, [u8]>,
+    /// Parsed `ab_glyph` font handle for layout and rasterization.
+    pub font: FontArc,
+    /// Normalization metrics extracted once at registration time.
+    metrics: FontMetrics,
+    /// Precomputed PDF metadata (only when `feature = "pdf"` is enabled).
+    #[cfg(feature = "pdf")]
+    pub pdf_meta: Option<PdfFontMeta>,
+}
+
+impl FontEntry {
+    fn new(bytes: Cow<'static, [u8]>, font: FontArc) -> Self {
+        let metrics = FontMetrics::from_font(&font);
+        #[cfg(feature = "pdf")]
+        let pdf_meta = PdfFontMeta::from_bytes(&bytes);
+        Self {
+            bytes,
+            font,
+            metrics,
+            #[cfg(feature = "pdf")]
+            pdf_meta,
+        }
+    }
+}
+
+/// Lazily initialized default `FontManager` containing the 4 embedded fonts.
+static DEFAULT_FONT_MANAGER: OnceLock<Arc<FontManager>> = OnceLock::new();
+
 /// Manages fonts and their mapping to ZPL font identifiers.
 ///
 /// This structure tracks registered fonts and maps them to the single-character
@@ -197,13 +398,18 @@ const INTERPRETATION_GAP: u32 = 6;
 pub struct FontManager {
     /// Maps ZPL font identifiers (as Strings) to internal font names.
     font_map: HashMap<String, String>,
-    /// Stores the actual font data indexed by internal font names.
-    font_index: HashMap<String, FontArc>,
-    /// Stores the raw TTF/OTF bytes indexed by internal font names.
-    font_bytes: HashMap<String, Vec<u8>>,
-    /// Normalization metrics per internal font name, computed at registration.
-    font_metrics: HashMap<String, FontMetrics>,
+    /// Stores immutable shared font entries indexed by internal font names.
+    font_index: HashMap<String, Arc<FontEntry>>,
 }
+
+// Compile-time guarantee that FontManager and its entries can be shared across threads.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FontManager>();
+    assert_send_sync::<FontEntry>();
+    #[cfg(feature = "pdf")]
+    assert_send_sync::<PdfFontMeta>();
+};
 
 impl Default for FontManager {
     /// Creates a `FontManager` with high-fidelity, lightweight open-source fonts
@@ -213,31 +419,57 @@ impl Default for FontManager {
     /// - Iosevka Term Slab (SIL Open Font License) is registered for monospace/slab identifiers ('A' to 'Z').
     /// - OCR-A is registered for OCR-A identifier ('H').
     /// - OCR-B is registered for OCR-B identifier ('E').
+    ///
+    /// Embedded fonts are borrowed directly from the binary (`Cow::Borrowed` +
+    /// `FontArc::try_from_slice`) with zero heap copy of raw font buffers.
     fn default() -> Self {
         let mut current = Self {
             font_map: HashMap::new(),
             font_index: HashMap::new(),
-            font_bytes: HashMap::new(),
-            font_metrics: HashMap::new(),
         };
 
         // Register default fonts for their respective alphanumeric ZPL identifiers
-        let _ = current.register_font("Iosevka Term Slab", MONO_FONT_BYTES, 'A', 'Z');
-        let _ = current.register_font("TeX Gyre Heros Cn", SANS_FONT_BYTES, '0', '9');
-        let _ = current.register_font("OCR-A", OCR_A_FONT_BYTES, 'H', 'H');
-        let _ = current.register_font("OCR-B", OCR_B_FONT_BYTES, 'E', 'E');
+        let _ = current.register_static_font("Iosevka Term Slab", MONO_FONT_BYTES, 'A', 'Z');
+        let _ = current.register_static_font("TeX Gyre Heros Cn", SANS_FONT_BYTES, '0', '9');
+        let _ = current.register_static_font("OCR-A", OCR_A_FONT_BYTES, 'H', 'H');
+        let _ = current.register_static_font("OCR-B", OCR_B_FONT_BYTES, 'E', 'E');
 
         current
     }
 }
 
 impl FontManager {
+    /// Returns a shared, lazily initialized default `FontManager` backed by a
+    /// process-wide `OnceLock` so default renders never re-parse embedded fonts.
+    pub fn shared_default() -> Arc<FontManager> {
+        DEFAULT_FONT_MANAGER
+            .get_or_init(|| Arc::new(Self::default()))
+            .clone()
+    }
+
+    /// Retrieves the immutable [`FontEntry`] for a font by its ZPL identifier.
+    pub fn get_font_entry(&self, name: &str) -> Option<&FontEntry> {
+        let font_name = self.font_map.get(name)?;
+        self.font_index.get(font_name).map(Arc::as_ref)
+    }
+
+    /// Resolves a ZPL identifier (falling back to ZPL II default font `'A'` when
+    /// unmapped) to its `(internal_name, &FontEntry)`.
+    pub fn resolve_font_entry(&self, name: &str) -> Option<(&str, &FontEntry)> {
+        let font_name = self
+            .font_map
+            .get(name)
+            .or_else(|| self.font_map.get("A"))?
+            .as_str();
+        let entry = self.font_index.get(font_name)?.as_ref();
+        Some((font_name, entry))
+    }
+
     /// Retrieves the raw TTF/OTF bytes for a font by its ZPL identifier.
     ///
     /// This is used by backends that need the raw font data (e.g., PDF embedding).
     pub fn get_font_bytes(&self, name: &str) -> Option<&[u8]> {
-        let font_name = self.font_map.get(name)?;
-        self.font_bytes.get(font_name).map(|v| v.as_slice())
+        self.get_font_entry(name).map(|e| e.bytes.as_ref())
     }
 
     /// Returns the internal font name mapped to a ZPL identifier.
@@ -250,16 +482,12 @@ impl FontManager {
     /// # Arguments
     /// * `name` - The ZPL font identifier (e.g., "0", "A").
     pub fn get_font(&self, name: &str) -> Option<&FontArc> {
-        let font_name = self.font_map.get(name);
-        if let Some(font_name) = font_name {
-            self.font_index.get(font_name)
-        } else {
-            None
-        }
+        self.get_font_entry(name).map(|e| &e.font)
     }
 
     /// Resolves a ZPL font identifier to its internal font name, falling back
     /// to ZPL II default font `'A'` when unmapped.
+    #[cfg(test)]
     pub(crate) fn resolve_font_name(&self, font_char: char) -> Option<&str> {
         let mut buf = [0; 4];
         let key = font_char.encode_utf8(&mut buf);
@@ -267,14 +495,6 @@ impl FontManager {
             .get(key)
             .or_else(|| self.font_map.get("A"))
             .map(|s| s.as_str())
-    }
-
-    /// Resolves raw TTF/OTF bytes for a ZPL font identifier, falling back to
-    /// ZPL II default font `'A'` when unmapped.
-    #[cfg(feature = "pdf")]
-    pub(crate) fn resolve_font_bytes(&self, font_char: char) -> Option<&[u8]> {
-        let name = self.resolve_font_name(font_char)?;
-        self.font_bytes.get(name).map(|v| v.as_slice())
     }
 
     /// Resolves a ZPL font identifier (falling back to ZPL II default font `'A'`)
@@ -290,13 +510,11 @@ impl FontManager {
         height: Option<u32>,
         width: Option<u32>,
     ) -> Option<(&FontArc, TextLayout)> {
-        let name = self.resolve_font_name(font_char)?;
-        let font = self.font_index.get(name)?;
-        let metrics = self
-            .font_metrics
-            .get(name)
-            .copied()
-            .unwrap_or_else(|| FontMetrics::from_font(font));
+        let mut buf = [0; 4];
+        let key = font_char.encode_utf8(&mut buf);
+        let (_, entry) = self.resolve_font_entry(key)?;
+        let font = &entry.font;
+        let metrics = entry.metrics;
 
         let h = height.unwrap_or(DEFAULT_FONT_HEIGHT).max(1) as f32;
 
@@ -415,6 +633,57 @@ impl FontManager {
     /// # Ok(())
     /// # }
     /// ```
+    /// Registers a `'static` embedded font without copying its bytes onto the heap.
+    fn register_static_font(
+        &mut self,
+        name: &str,
+        bytes: &'static [u8],
+        from: char,
+        to: char,
+    ) -> ZplResult<()> {
+        let font = FontArc::try_from_slice(bytes)
+            .map_err(|_| ZplError::FontError("Invalid font data".into()))?;
+        self.font_index.insert(
+            name.to_string(),
+            Arc::new(FontEntry::new(Cow::Borrowed(bytes), font)),
+        );
+        self.assign_font(name, from, to);
+        Ok(())
+    }
+
+    /// Registers a font from owned raw bytes (`Cow::Owned`) and maps it to a
+    /// range of ZPL identifiers.
+    pub fn register_font_bytes(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+        from: char,
+        to: char,
+    ) -> ZplResult<()> {
+        let font = FontArc::try_from_vec(bytes.clone())
+            .map_err(|_| ZplError::FontError("Invalid font data".into()))?;
+        self.font_index.insert(
+            name.to_string(),
+            Arc::new(FontEntry::new(Cow::Owned(bytes), font)),
+        );
+        self.assign_font(name, from, to);
+        Ok(())
+    }
+
+    /// Registers a font loaded from a file path on disk and maps it to a range
+    /// of ZPL identifiers.
+    pub fn register_font_file(
+        &mut self,
+        name: &str,
+        path: impl AsRef<Path>,
+        from: char,
+        to: char,
+    ) -> ZplResult<()> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| ZplError::FontError(format!("Failed to read font file: {e}")))?;
+        self.register_font_bytes(name, bytes, from, to)
+    }
+
     pub fn register_font(
         &mut self,
         name: &str,
@@ -422,14 +691,7 @@ impl FontManager {
         from: char,
         to: char,
     ) -> ZplResult<()> {
-        let font = FontArc::try_from_vec(bytes.to_vec())
-            .map_err(|_| ZplError::FontError("Invalid font data".into()))?;
-        self.font_metrics
-            .insert(name.to_string(), FontMetrics::from_font(&font));
-        self.font_index.insert(name.to_string(), font);
-        self.font_bytes.insert(name.to_string(), bytes.to_vec());
-        self.assign_font(name, from, to);
-        Ok(())
+        self.register_font_bytes(name, bytes.to_vec(), from, to)
     }
 
     /// Internal helper to assign a registered font to a range of ZPL identifiers.
@@ -507,5 +769,64 @@ mod tests {
         assert_eq!(fm.resolve_font_name('\0'), fm.get_font_name("A"));
         assert_eq!(fm.resolve_font_name('?'), Some("Iosevka Term Slab"));
         assert_eq!(fm.resolve_font_name('0'), Some("TeX Gyre Heros Cn"));
+    }
+
+    #[test]
+    fn embedded_fonts_are_borrowed_and_shared_default_is_singleton() {
+        let fm1 = FontManager::shared_default();
+        let fm2 = FontManager::shared_default();
+        assert!(Arc::ptr_eq(&fm1, &fm2));
+
+        for id in ["A", "0", "H", "E"] {
+            let entry = fm1.get_font_entry(id).expect("embedded font entry");
+            assert!(
+                matches!(entry.bytes, Cow::Borrowed(_)),
+                "embedded font '{id}' must use Cow::Borrowed"
+            );
+        }
+
+        let (name, entry) = fm1.resolve_font_entry("?").expect("fallback entry");
+        assert_eq!(name, "Iosevka Term Slab");
+        assert!(matches!(entry.bytes, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn register_font_bytes_uses_owned_cow() {
+        let mut fm = FontManager::default();
+        fm.register_font_bytes("CustomMono", MONO_FONT_BYTES.to_vec(), 'Z', 'Z')
+            .expect("register custom font bytes");
+        let entry = fm.get_font_entry("Z").expect("custom entry");
+        assert!(matches!(entry.bytes, Cow::Owned(_)));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_font_meta_precomputed_for_all_embedded_fonts() {
+        let fm = FontManager::shared_default();
+
+        let mono = fm.get_font_entry("A").unwrap().pdf_meta.expect("mono meta");
+        assert!(!mono.is_cff);
+        assert!(mono.cff_table_range.is_none());
+        assert!(mono.units_per_em > 0);
+        assert_ne!(mono.flags & 1, 0, "Iosevka should be marked FixedPitch");
+
+        let sans = fm.get_font_entry("0").unwrap().pdf_meta.expect("sans meta");
+        assert!(sans.is_cff);
+        assert!(sans.cff_table_range.is_some());
+        assert!(sans.units_per_em > 0);
+
+        let ocra = fm.get_font_entry("H").unwrap().pdf_meta.expect("ocra meta");
+        assert!(!ocra.is_cff);
+        assert!(ocra.cff_table_range.is_none());
+
+        let ocrb = fm.get_font_entry("E").unwrap().pdf_meta.expect("ocrb meta");
+        assert!(ocrb.is_cff);
+        assert!(ocrb.cff_table_range.is_some());
+
+        // CFF byte range must stay within raw bytes and start with CFF1 header (1, 0).
+        let sans_entry = fm.get_font_entry("0").unwrap();
+        let (start, end) = sans.cff_table_range.unwrap();
+        let cff_slice = &sans_entry.bytes[start..end];
+        assert_eq!(&cff_slice[..2], &[1, 0]);
     }
 }

@@ -3,6 +3,7 @@
 use thiserror::Error;
 
 /// Errors that can occur during ZPL parsing and rendering.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ZplError {
     /// Error during the parsing phase (nom).

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::engine::common::{
     AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code49Config, Code128Config,
     DataMatrixConfig, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Tlc39Config,
@@ -25,7 +27,11 @@ pub trait ZplForgeBackend {
     }
 
     /// Configures the font manager used for text rendering.
-    fn setup_font_manager(&mut self, font_manager: &FontManager);
+    fn setup_font_manager(&mut self, font_manager: Arc<FontManager>);
+
+    /// Resets per-render state so a backend instance can be reused across
+    /// consecutive `render_with` calls without reallocating internal buffers.
+    fn reset(&mut self) {}
 
     /// Renders a single line of text.
     ///
