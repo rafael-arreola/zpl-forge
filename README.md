@@ -22,13 +22,13 @@ See [**Visual Documentation (`examples/EXAMPLES.md`)**](https://github.com/rafae
 > **Benchmark Environment:** Measured locally on a **Mac Studio (Apple M1 Max, macOS)** in release mode (`cargo run --release --example <name>`).
 
 - **Single-Label Render Times (embedded fonts cached via `OnceLock<Arc<FontManager>>`):**
-  - **Shipping Label (`01_shipping_label`):** PNG **16.37 ms** (`70 KB`) | Native PDF **1.37 ms** (`16 KB`)
-  - **19-Symbology Barcode Gallery (`02_barcodes_gallery`):** PNG **20.57 ms** (`71 KB`) | Native PDF **3.42 ms** (`30 KB`)
-  - **Templates & Logic (`03_templates_and_logic`):** Fast PNG **2.61 ms** (`73 KB`) | Native PDF **1.03 ms** (`11 KB`)
-  - **Shapes & Color (`04_shapes_and_color`):** PNG **21.32 ms** (`97 KB`) | Native PDF **1.41 ms** (`15 KB`)
-  - **Fonts & Unicode (`05_custom_fonts_and_unicode`):** PNG **19.06 ms** (`96 KB`) | Native PDF **1.98 ms** (`33 KB` with subsetted `Lato.ttf`)
+  - **Shipping Label (`01_shipping_label`):** PNG **12.19 ms** (`70 KB`) | Native PDF **1.11 ms** (`16 KB`)
+  - **19-Symbology Barcode Gallery (`02_barcodes_gallery`):** PNG **20.90 ms** (`71 KB`) | Native PDF **3.29 ms** (`30 KB`)
+  - **Templates & Logic (`03_templates_and_logic`):** Fast PNG **2.26 ms** (`73 KB`) | Native PDF **0.94 ms** (`11 KB`)
+  - **Shapes & Color (`04_shapes_and_color`):** PNG **22.16 ms** (`97 KB`) | Native PDF **1.52 ms** (`14 KB`)
+  - **Fonts & Unicode (`05_custom_fonts_and_unicode`):** PNG **17.58 ms** (`96 KB`) | Native PDF **2.06 ms** (`33 KB` with subsetted `Lato.ttf`)
 - **Massive Bulk Batching (`06_batch_multipage_pdf`):**
-  - **1,000-Page Vector PDF (`render_pages` + shared `^GF` icon):** **447.05 ms** total (**0.447 ms/page**, **2,237 pages/sec**, **2.54 MB**) with `ImageXObject` deduplication.
+  - **1,000-Page Vector PDF (`render_pages` + shared `^GF` icon):** **453.90 ms** total (**0.454 ms/page**, **2,203 pages/sec**, **2.54 MB**) with `ImageXObject` deduplication.
 - **PDF Font Subsetting (Type0 / CIDFont Identity-H via `subsetter`):**
   - Embedded `TeXGyreHerosCn-Bold.otf` (133 KB raw / 63 KB zlib) → **2.7 KB** total PDF (**-97.9%**)
   - Custom `Lato.ttf` (657 KB raw / 337 KB zlib) → **6.4 KB** total PDF (**-99.0%**)
@@ -66,8 +66,7 @@ zpl-forge = { version = "0.3.2", default-features = false, features = ["pdf"] }
 
 ```rust
 use std::collections::HashMap;
-use zpl_forge::forge::png::PngBackend;
-use zpl_forge::{Resolution, Unit, ZplEngine};
+use zpl_forge::{PngBackend, Resolution, Unit, ZplEngine};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let zpl = "^XA^FO50,50^A0N,50,50^FDHello World^FS^XZ";
@@ -86,8 +85,7 @@ Outputs selectable, searchable vector PDFs with full Unicode support, kerning (`
 
 ```rust
 use std::collections::HashMap;
-use zpl_forge::forge::pdf_native::PdfNativeBackend;
-use zpl_forge::{Resolution, Unit, ZplEngine};
+use zpl_forge::{PdfNativeBackend, Resolution, Unit, ZplEngine};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let zpl = "^XA^FO50,50^A0N,50,50^FDSelectable Text € Ł Ω Ñ^FS^XZ";
@@ -106,8 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Templates pre-compile `{{variable}}` segments once at `ZplEngine::new()`. Use `render_resolved` or `render_with` with any `VariableResolver` (`HashMap`, `BTreeMap`, `&[(&str, &str)]`, `()` for fixed labels, or `FnResolver`). Configure missing variables with `MissingVariablePolicy::{KeepLiteral, Empty, Error}`.
 
 ```rust
-use zpl_forge::forge::png::PngBackend;
-use zpl_forge::{MissingVariablePolicy, Resolution, Unit, ZplEngine, ZplForgeBackend};
+use zpl_forge::{
+    MissingVariablePolicy, PngBackend, Resolution, Unit, ZplEngine, ZplForgeBackend,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let zpl = "^XA^FO50,50^A0N,50,50^FDHello {{NAME}}^FS^XZ";
@@ -175,7 +174,7 @@ ZPL-Forge ships with four freely distributable, zero-system-dependency fonts in 
 | **OCR-B**             | `E`             | Machine-readable standard (Zebra `E`)                           | Free (Schwarz)    |
 | **OCR-A**             | `H`             | Industrial OCR standard (Zebra `H`)                             | BSD-3-Clause      |
 
-Register custom static TrueType (`.ttf`) or OpenType (`.otf`) fonts via `FontManager::register_font_bytes`, `register_font_file`, or `register_font`, then attach `Arc<FontManager>` with `engine.set_fonts(...)`. Custom fonts are subsetted into PDFs (`CIDFontType2` for TrueType, `CIDFontType0C` for CFF/OTF) with full Unicode `/ToUnicode` CMaps.
+Register custom static TrueType (`.ttf`) or OpenType (`.otf`) fonts via `FontManager::register_font_bytes`, `register_font_file`, or `register_font`, then attach `Arc<FontManager>` with `engine.with_fonts(...)` (builder) or `engine.set_fonts(...)` (mutator). Custom fonts are subsetted into PDFs (`CIDFontType2` for TrueType, `CIDFontType0C` for CFF/OTF) with full Unicode `/ToUnicode` CMaps.
 
 - **Bitmap vs scalable identifiers:** `A`–`H` emulate Zebra's dot-matrix bitmap magnification (font `B` is uppercase-only), `P`–`V` use proportional condensed sans sizing, and `0`–`9` / `I`–`O` / `W`–`Z` are fully scalable. Register brand fonts on scalable identifiers (`0`–`9`, `I`–`O`, `W`–`Z`).
 - **Variable fonts:** export static instances per weight (e.g., via `fonttools varLib.instancer`) before registering.
@@ -218,6 +217,8 @@ See [`examples/05_custom_fonts_and_unicode.rs`](https://github.com/rafael-arreol
 | `^BZ`         | POSTNET                | Native 5-bar postal encoder, integer-rounded dot pitch                 |
 
 > **Breaking changes in `0.3.2`:** `^BB` is now **CODABLOCK-F** and **ANSI Codabar** is **`^BK`** (matching the official Zebra ZPL II specification), `ZplForgeBackend::setup_font_manager` takes `Arc<FontManager>`, and `ZplError` is marked `#[non_exhaustive]`.
+>
+> **Upcoming major release (`1.0`) API updates:** `PngBackend` and `PdfNativeBackend` are re-exported directly at the crate root (`zpl_forge::PngBackend`, `zpl_forge::PdfNativeBackend`), replacing wildcard `engine::*` exports with explicit SemVer re-exports. `ZplEngine::with_fonts` provides builder-style font attachment, `forge::barcodes` is now `pub(crate)`, and `ZplForgeBackend` is streamlined to 13 methods taking `TextDraw`, `ShapeStyle`, `BarcodeDraw`, and `BarcodeSpec` (with pre-parsed `Option<[u8; 3]>` RGB colors). Public enums, configs, options, draw descriptors, and diagnostics are marked `#[non_exhaustive]` for forward-compatible evolution.
 
 ### Layout, Text, Graphics & Control
 

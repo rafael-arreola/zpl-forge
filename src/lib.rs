@@ -9,12 +9,12 @@
 //! - **Adaptive PNG Backend**: Starts as a 1 byte/pixel `L8` grayscale canvas, promotes lazily to `Rgb` only for non-grayscale colors, and offers `PngBackend::new().fast()` for low-latency encoding.
 //! - **Native Vector PDF Backend**: Embeds subsetted **Type0 / CIDFont (`Identity-H`)** fonts via `subsetter` (`CIDFontType2` for TrueType, `CIDFontType0C` for CFF/OpenType), full Unicode `/ToUnicode` UTF-16BE CMaps, kerning (`TJ`), and `ImageXObject` deduplication.
 //! - **Official ZPL II Export**: Transpile templates and custom extensions to standard ZPL II via [`to_official_zpl`], [`to_official_zpl_with`], [`to_official_zpl_with_options`], and [`to_official_zpl_with_options_resolved`].
-//! - **Zero-Copy Templating & Batching**: Pre-compile `{{variable}}` placeholders with [`VariableResolver`], [`FnResolver`], and [`MissingVariablePolicy`]; reuse backends with [`ZplEngine::render_with`], [`ZplEngine::render_resolved`], and multi-page [`ZplEngine::render_pages`].
+//! - **Zero-Copy Templating & Batching**: Pre-compile `{{variable}}` placeholders with [`VariableResolver`], [`FnResolver`], and [`MissingVariablePolicy`]; attach shared fonts with [`ZplEngine::with_fonts`]; reuse backends with [`ZplEngine::render_with`], [`ZplEngine::render_resolved`], and multi-page [`ZplEngine::render_pages`].
 //! - **Introspection & Editing**: Inspect templates with [`ZplEngine::variables`] and [`ZplEngine::diagnostics`] ([`ZplDiagnostic`]), and format, shift, or rescale labels programmatically with [`ZplDocument`].
 //!
 //! ## Cargo Features
-//! - **`png`** *(default)*: Enables `forge::png::PngBackend` (`image`, `imageproc`, `rxing`, `base64`).
-//! - **`pdf`** *(default)*: Enables `forge::pdf_native::PdfNativeBackend` (`lopdf`, `subsetter`, `flate2`, `image`, `rxing`, `base64`).
+//! - **`png`** *(default)*: Enables `PngBackend` (re-exported at the crate root and under `forge::png::PngBackend`) using `image`, `imageproc`, `rxing`, and `base64`.
+//! - **`pdf`** *(default)*: Enables `PdfNativeBackend` (re-exported at the crate root and under `forge::pdf_native::PdfNativeBackend`) using `lopdf`, `subsetter`, `flate2`, `image`, `rxing`, and `base64`.
 //! - **`extended-barcodes`** *(default)*: Enables pure-Rust `bwipp-rs` encoders for stacked/composite barcodes and ISO-exact `^BQ`/`^B7` defaults.
 //! - **`tracing`**: Enables internal debug logging via `tracing`.
 //!
@@ -26,8 +26,7 @@
 //! # fn main() -> zpl_forge::ZplResult<()> {
 //! # #[cfg(feature = "png")]
 //! # {
-//! use zpl_forge::{ZplEngine, Unit, Resolution};
-//! use zpl_forge::forge::png::PngBackend;
+//! use zpl_forge::{PngBackend, Resolution, Unit, ZplEngine};
 //! use std::collections::HashMap;
 //!
 //! let zpl_input = "^XA^FO50,50^A0N,50,50^FDZPL Forge^FS^XZ";
