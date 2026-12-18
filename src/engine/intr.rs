@@ -142,7 +142,7 @@ fn magnify_bitmap(stored: &StoredGraphic, mx: u32, my: u32) -> ZplResult<(u32, u
         .height
         .checked_mul(my)
         .ok_or_else(|| ZplError::SecurityLimitExceeded("^XG height overflow".into()))?;
-    let out_size = crate::forge::bitmap_size(out_w, out_h)?;
+    let out_size = crate::limits::bitmap_size(out_w, out_h)?;
     let out_bpr = (out_w as usize).div_ceil(8);
     let mut out = vec![0u8; out_size];
 
@@ -448,13 +448,13 @@ impl<'a> ZplInstructionBuilder<'a> {
                 }
 
                 cmd::Command::GraphicTextColor { color } => {
-                    let rgb = crate::forge::parse_hex_color(Some(color))?;
+                    let rgb = crate::limits::parse_hex_color(Some(color))?;
                     current_text_rgb = Some(rgb);
                     self.state.font.color = Some(color.clone());
                 }
 
                 cmd::Command::GraphicLineColor { color } => {
-                    let rgb = crate::forge::parse_hex_color(Some(color))?;
+                    let rgb = crate::limits::parse_hex_color(Some(color))?;
                     current_line_rgb = Some(rgb);
                     self.state.attributes.custom_line_color = Some(color.clone());
                 }
@@ -480,7 +480,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                         ZplError::SecurityLimitExceeded("~DG width overflow".into())
                     })?;
                     let height = total_bytes / bytes_per_row;
-                    let size = crate::forge::bitmap_size(width, height)?;
+                    let size = crate::limits::bitmap_size(width, height)?;
                     let mut bytes = tools::decode_graphic(None, data, *bytes_per_row as usize)?;
                     if bytes.len() > size {
                         return Err(ZplError::ImageError(
@@ -551,7 +551,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                         ZplError::SecurityLimitExceeded("^GF width overflow".into())
                     })?;
                     let height = total / bpr;
-                    let size = crate::forge::bitmap_size(width, height)?;
+                    let size = crate::limits::bitmap_size(width, height)?;
                     let mut bytes = tools::decode_graphic(Some(compression), data, bpr as usize)?;
                     if bytes.len() > size {
                         return Err(ZplError::ImageError(

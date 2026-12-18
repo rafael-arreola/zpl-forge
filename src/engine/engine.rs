@@ -5,9 +5,8 @@ use crate::{
     FontManager, ZplError, ZplResult,
     ast::{cmd, parse_zpl},
     engine::{backend, common, font, intr},
-    forge::zpl::{
+    template::{
         DiagnosticKind, DiagnosticSeverity, MissingVariablePolicy, VariableResolver, ZplDiagnostic,
-        ZplExportOptions, transpile_commands_with_policy,
     },
 };
 
@@ -477,6 +476,14 @@ impl ZplEngine {
         self.label_length
     }
 
+    pub(crate) fn commands(&self) -> &[cmd::Command] {
+        &self.commands
+    }
+
+    pub(crate) fn missing_variable_policy(&self) -> MissingVariablePolicy {
+        self.missing_variable_policy
+    }
+
     /// Sets the font manager to be used during rendering.
     ///
     /// If no font manager is provided, a default one will be used.
@@ -493,7 +500,7 @@ impl ZplEngine {
         }
         let width = self.width.to_dots(self.resolution);
         let height = self.height.to_dots(self.resolution);
-        crate::forge::validate_raster_dimensions(width, height)?;
+        crate::limits::validate_raster_dimensions(width, height)?;
         Ok((width, height))
     }
 
@@ -570,72 +577,6 @@ impl ZplEngine {
         }
 
         backend.finalize()
-    }
-
-    /// Renders the label directly to native vector PDF bytes using default backend settings.
-    #[cfg(feature = "pdf")]
-    pub fn to_pdf(&self) -> ZplResult<Vec<u8>> {
-        self.render_resolved(crate::forge::pdf_native::PdfNativeBackend::new(), &())
-    }
-
-    /// Renders the label directly to PNG image bytes using default backend settings.
-    #[cfg(feature = "png")]
-    pub fn to_png(&self) -> ZplResult<Vec<u8>> {
-        self.render_resolved(crate::forge::png::PngBackend::new(), &())
-    }
-
-    /// Exports the parsed template as official, printer-ready ZPL II text using default options.
-    pub fn to_zpl<V: VariableResolver + ?Sized>(&self, variables: &V) -> ZplResult<String> {
-        self.to_zpl_with_options(variables, &ZplExportOptions::default())
-    }
-
-    /// Exports the parsed template as official ZPL II text with custom export options.
-    pub fn to_zpl_with_options<V: VariableResolver + ?Sized>(
-        &self,
-        variables: &V,
-        options: &ZplExportOptions,
-    ) -> ZplResult<String> {
-        transpile_commands_with_policy(
-            &self.commands,
-            variables,
-            options,
-            self.missing_variable_policy,
-        )
-    }
-
-    /// Exports the parsed template multiple times into a single concatenated official ZPL II
-    /// stream, using a different variable map for each label.
-    pub fn to_zpl_pages<V: VariableResolver>(&self, pages_variables: &[V]) -> ZplResult<String> {
-        self.to_zpl_pages_with_options(pages_variables, &ZplExportOptions::default())
-    }
-
-    /// Exports multiple templated labels into a single official ZPL II stream with custom options.
-    pub fn to_zpl_pages_with_options<V: VariableResolver>(
-        &self,
-        pages_variables: &[V],
-        options: &ZplExportOptions,
-    ) -> ZplResult<String> {
-        if pages_variables.is_empty() {
-            return Ok(String::new());
-        }
-
-        let mut output = String::new();
-        for (idx, vars) in pages_variables.iter().enumerate() {
-            let page_zpl = transpile_commands_with_policy(
-                &self.commands,
-                vars,
-                options,
-                self.missing_variable_policy,
-            )?;
-            if page_zpl.is_empty() {
-                continue;
-            }
-            if idx > 0 && !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(&page_zpl);
-        }
-        Ok(output)
     }
 
     /// Helper method to execute the parsed instructions on the provided backend.

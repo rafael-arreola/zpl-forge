@@ -5,11 +5,9 @@
 //! and `imageproc` crates.
 
 use std::cmp::max;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ab_glyph::{Font, FontArc, PxScaleFont, ScaleFont};
 use image::{
@@ -35,6 +33,7 @@ use crate::engine::{
     DataMatrixConfig, FontManager, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Tlc39Config,
     ZplForgeBackend,
 };
+use crate::limits::BoundedLruCache;
 use crate::{ZplError, ZplResult};
 
 /// `sqrt(3) / 2` for pointy-top hexagonal cell geometry (MaxiCode).
@@ -172,79 +171,40 @@ impl CachedGicImage {
     }
 }
 
-struct GicCacheEntry {
-    image: Arc<CachedGicImage>,
-    byte_size: usize,
-    last_used: AtomicU64,
-}
-
 struct GicCache {
-    entries: HashMap<GicCacheKey, GicCacheEntry>,
-    total_bytes: usize,
-    clock: AtomicU64,
+    inner: BoundedLruCache<GicCacheKey, Arc<CachedGicImage>>,
 }
 
 impl GicCache {
-    fn new() -> Self {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            total_bytes: 0,
-            clock: AtomicU64::new(1),
+            inner: BoundedLruCache::new(max_bytes, max_entries),
         }
     }
 
-    fn get(&self, key: &GicCacheKey) -> Option<Arc<CachedGicImage>> {
-        let entry = self.entries.get(key)?;
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-        entry.last_used.store(tick, Ordering::Relaxed);
-        Some(Arc::clone(&entry.image))
+    fn get(&mut self, key: &GicCacheKey) -> Option<Arc<CachedGicImage>> {
+        self.inner.get(key)
     }
 
-    fn insert_with_limits(
-        &mut self,
-        key: GicCacheKey,
-        image: Arc<CachedGicImage>,
-        max_entries: usize,
-        max_bytes: usize,
-    ) {
+    fn insert(&mut self, key: GicCacheKey, image: Arc<CachedGicImage>) {
         let byte_size = image.byte_size();
-        if max_entries == 0 || byte_size > max_bytes {
-            return;
-        }
-        if let Some(existing) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(existing.byte_size);
-        }
-        while self.entries.len() >= max_entries
-            || self.total_bytes.saturating_add(byte_size) > max_bytes
-        {
-            let Some(victim_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            if let Some(victim) = self.entries.remove(&victim_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(victim.byte_size);
-            }
-        }
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-        self.total_bytes = self.total_bytes.saturating_add(byte_size);
-        self.entries.insert(
-            key,
-            GicCacheEntry {
-                image,
-                byte_size,
-                last_used: AtomicU64::new(tick),
-            },
-        );
+        self.inner.insert_with_size(key, image, byte_size);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.inner.total_bytes()
     }
 }
 
-fn global_gic_cache() -> &'static RwLock<GicCache> {
-    static CACHE: OnceLock<RwLock<GicCache>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(GicCache::new()))
+fn global_gic_cache() -> &'static Mutex<GicCache> {
+    static CACHE: OnceLock<Mutex<GicCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GicCache::new(GIC_CACHE_MAX_BYTES, GIC_CACHE_MAX_ENTRIES)))
 }
 
 #[inline]
@@ -614,7 +574,7 @@ impl PngBackend {
     ) -> ZplResult<Arc<CachedGicImage>> {
         let trimmed = data.trim();
         let key = GicCacheKey::compute(trimmed, width, height);
-        if let Ok(cache) = global_gic_cache().read()
+        if let Ok(mut cache) = global_gic_cache().lock()
             && let Some(hit) = cache.get(&key)
         {
             return Ok(hit);
@@ -648,13 +608,8 @@ impl PngBackend {
         };
 
         let cached = Arc::new(CachedGicImage::from_rgb(resized_img));
-        if let Ok(mut cache) = global_gic_cache().write() {
-            cache.insert_with_limits(
-                key,
-                Arc::clone(&cached),
-                GIC_CACHE_MAX_ENTRIES,
-                GIC_CACHE_MAX_BYTES,
-            );
+        if let Ok(mut cache) = global_gic_cache().lock() {
+            cache.insert(key, Arc::clone(&cached));
         }
         Ok(cached)
     }
@@ -3077,7 +3032,7 @@ mod tests {
         assert!(matches!(first.as_ref(), CachedGicImage::Rgb(_)));
 
         // Byte-budget and entry-count cap enforcement.
-        let mut cache = GicCache::new();
+        let mut cache = GicCache::new(8, 4);
         let k1 = GicCacheKey::compute("one", 2, 2);
         let k2 = GicCacheKey::compute("two", 2, 2);
         let k3 = GicCacheKey::compute("three", 2, 2);
@@ -3085,22 +3040,22 @@ mod tests {
         let small = Arc::new(CachedGicImage::Gray(GrayImage::new(2, 2))); // 4 bytes
         let big = Arc::new(CachedGicImage::Gray(GrayImage::new(4, 4))); // 16 bytes
 
-        cache.insert_with_limits(k1, Arc::clone(&small), 4, 8);
-        cache.insert_with_limits(k2, Arc::clone(&small), 4, 8);
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.total_bytes, 8);
+        cache.insert(k1, Arc::clone(&small));
+        cache.insert(k2, Arc::clone(&small));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 8);
 
         // Touch k1 so k2 becomes the LRU victim.
         assert!(cache.get(&k1).is_some());
-        cache.insert_with_limits(k3, Arc::clone(&small), 4, 8);
+        cache.insert(k3, Arc::clone(&small));
         assert!(cache.get(&k2).is_none(), "LRU entry should be evicted");
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&k3).is_some());
-        assert_eq!(cache.total_bytes, 8);
+        assert_eq!(cache.total_bytes(), 8);
 
         // Oversized entry (> max_bytes) must be skipped without evicting existing entries.
-        cache.insert_with_limits(k_big, big, 4, 8);
+        cache.insert(k_big, big);
         assert!(cache.get(&k_big).is_none());
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.len(), 2);
     }
 }

@@ -5,227 +5,15 @@
 //! ZPL II text without losing hardware/format commands or barcode parameters.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use crate::ZplResult;
 use crate::ast::cmd::Command;
 use crate::ast::commons::Barcode1DKind;
-
-/// Zero-copy variable lookup trait for template substitution (`{{var}}`) and `^IFC` conditions.
-pub trait VariableResolver {
-    /// Returns the replacement value for `key`, or `None` if absent.
-    fn get(&self, key: &str) -> Option<&str>;
-}
-
-impl<T: VariableResolver + ?Sized> VariableResolver for &T {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        (**self).get(key)
-    }
-}
-
-impl VariableResolver for HashMap<String, String> {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        HashMap::get(self, key).map(String::as_str)
-    }
-}
-
-impl VariableResolver for HashMap<&str, &str> {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        HashMap::get(self, key).copied()
-    }
-}
-
-impl VariableResolver for BTreeMap<String, String> {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        BTreeMap::get(self, key).map(String::as_str)
-    }
-}
-
-impl VariableResolver for BTreeMap<&str, &str> {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        BTreeMap::get(self, key).copied()
-    }
-}
-
-impl VariableResolver for [(&str, &str)] {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        self.iter()
-            .find_map(|&(k, v)| if k == key { Some(v) } else { None })
-    }
-}
-
-impl<const N: usize> VariableResolver for [(&str, &str); N] {
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        VariableResolver::get(self.as_slice(), key)
-    }
-}
-
-impl VariableResolver for () {
-    #[inline]
-    fn get(&self, _key: &str) -> Option<&str> {
-        None
-    }
-}
-
-/// Adapter turning a closure `Fn(&str) -> Option<&'static str>` into a [`VariableResolver`].
-///
-/// For lookups borrowing non-`'static` state, implement [`VariableResolver`] directly on a struct.
-pub struct FnResolver<F>(pub F);
-
-impl<F> VariableResolver for FnResolver<F>
-where
-    F: Fn(&str) -> Option<&'static str>,
-{
-    #[inline]
-    fn get(&self, key: &str) -> Option<&str> {
-        (self.0)(key)
-    }
-}
-
-/// Policy controlling how missing `{{var}}` placeholders are handled during rendering/export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MissingVariablePolicy {
-    /// Leave the original `{{var}}` placeholder verbatim (default).
-    #[default]
-    KeepLiteral,
-    /// Replace missing placeholders with an empty string.
-    Empty,
-    /// Return [`crate::ZplError::InstructionError`] when a placeholder is missing.
-    Error,
-}
-
-/// Compiled predicate for `^IFC` conditional fields.
-///
-/// Evaluation rules:
-/// - `Eq`: `variables.get(var) == Some(expected)` (`^IFCvar,expected`, `^IFCvar==expected`, `^IFCvar,==expected`).
-/// - `NotEq`: `variables.get(var) != Some(expected)` (`^IFCvar!=expected`, `^IFCvar,!=expected`).
-/// - `Truthy`: `variables.get(var)` is `Some(v)` and `!v.trim().is_empty()` (`^IFCvar,`).
-/// - `Falsy`: `variables.get(var)` is `None` or `v.trim().is_empty()` (`^IFC!var,`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IfPredicate {
-    /// Equality match (`var == expected`).
-    Eq { var: String, expected: String },
-    /// Inequality match (`var != expected`).
-    NotEq { var: String, expected: String },
-    /// Truthy check (present and non-empty after trim).
-    Truthy { var: String },
-    /// Negated check (missing or empty after trim).
-    Falsy { var: String },
-}
-
-impl IfPredicate {
-    /// Parses an `^IFC` `(variable, value)` pair into a structured predicate.
-    ///
-    /// Supports both legacy `^IFCvar,expected` and extended forms:
-    /// - `^IFCvar==expected` (or `^IFCvar,==expected`)
-    /// - `^IFCvar!=expected` (or `^IFCvar,!=expected`)
-    /// - `^IFCvar` / `^IFCvar,` (truthy: non-empty after trim)
-    /// - `^IFC!var` / `^IFC!var,` (falsy: missing or empty after trim)
-    pub fn from_parts(variable: &str, value: &str) -> Self {
-        let var = variable.trim();
-        let val = value.trim();
-
-        if val.is_empty() {
-            if let Some((lhs, rhs)) = var.split_once("!=") {
-                return Self::NotEq {
-                    var: lhs.trim().to_owned(),
-                    expected: rhs.trim().to_owned(),
-                };
-            }
-            if let Some((lhs, rhs)) = var.split_once("==") {
-                return Self::Eq {
-                    var: lhs.trim().to_owned(),
-                    expected: rhs.trim().to_owned(),
-                };
-            }
-            if let Some(neg) = var.strip_prefix('!') {
-                return Self::Falsy {
-                    var: neg.trim().to_owned(),
-                };
-            }
-            return Self::Truthy {
-                var: var.to_owned(),
-            };
-        }
-
-        if let Some(expected) = val.strip_prefix("!=") {
-            return Self::NotEq {
-                var: var.to_owned(),
-                expected: expected.trim().to_owned(),
-            };
-        }
-        if let Some(expected) = val.strip_prefix("==") {
-            return Self::Eq {
-                var: var.to_owned(),
-                expected: expected.trim().to_owned(),
-            };
-        }
-
-        Self::Eq {
-            var: var.to_owned(),
-            expected: val.to_owned(),
-        }
-    }
-
-    /// Returns the variable name referenced by this predicate.
-    pub fn variable(&self) -> &str {
-        match self {
-            Self::Eq { var, .. }
-            | Self::NotEq { var, .. }
-            | Self::Truthy { var }
-            | Self::Falsy { var } => var,
-        }
-    }
-
-    /// Evaluates this predicate against `variables`.
-    pub fn matches<V: VariableResolver + ?Sized>(&self, variables: &V) -> bool {
-        match self {
-            Self::Eq { var, expected } => variables.get(var) == Some(expected.as_str()),
-            Self::NotEq { var, expected } => variables.get(var) != Some(expected.as_str()),
-            Self::Truthy { var } => variables.get(var).is_some_and(|v| !v.trim().is_empty()),
-            Self::Falsy { var } => variables.get(var).is_none_or(|v| v.trim().is_empty()),
-        }
-    }
-}
-
-/// Severity level for a [`ZplDiagnostic`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DiagnosticSeverity {
-    /// Informational notice (e.g., custom extension command in use).
-    Info,
-    /// Potential issue (e.g., unsupported command or out-of-bounds element).
-    Warning,
-}
-
-/// Classification of a [`ZplDiagnostic`] emitted by `ZplEngine::diagnostics`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DiagnosticKind {
-    /// Command not natively recognized by the parser/engine.
-    UnsupportedCommand,
-    /// Rendered element lies outside the configured label dimensions.
-    OutOfBounds,
-    /// `zpl-forge` custom extension command (`^GIC`, `^GTC`, `^GLC`, `^IFC`).
-    CustomExtension,
-}
-
-/// Non-fatal diagnostic emitted when inspecting a parsed ZPL label.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZplDiagnostic {
-    /// Diagnostic severity.
-    pub severity: DiagnosticSeverity,
-    /// Diagnostic category.
-    pub kind: DiagnosticKind,
-    /// Human-readable description.
-    pub message: String,
-}
+pub use crate::template::{
+    DiagnosticKind, DiagnosticSeverity, FnResolver, IfPredicate, MissingVariablePolicy,
+    VariableResolver, ZplDiagnostic,
+};
 
 /// Luminance threshold above which a custom hex color (`^GLC` / `^GTC`) is treated
 /// as white when `ZplExportOptions::preserve_white_colors` is enabled.
@@ -2095,68 +1883,34 @@ impl ImageCacheKey {
 
 #[cfg(any(feature = "png", feature = "pdf", test))]
 struct GfaCache {
-    entries: HashMap<ImageCacheKey, std::sync::Arc<String>>,
-    order: std::collections::VecDeque<ImageCacheKey>,
-    total_bytes: usize,
-    max_bytes: usize,
-    max_entries: usize,
+    inner: crate::limits::BoundedLruCache<ImageCacheKey, std::sync::Arc<String>>,
 }
 
 #[cfg(any(feature = "png", feature = "pdf", test))]
 impl GfaCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            total_bytes: 0,
-            max_bytes,
-            max_entries,
+            inner: crate::limits::BoundedLruCache::new(max_bytes, max_entries),
         }
     }
 
     fn get(&mut self, key: &ImageCacheKey) -> Option<std::sync::Arc<String>> {
-        let hit = self.entries.get(key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-            self.order.push_back(*key);
-        }
-        Some(hit)
+        self.inner.get(key)
     }
 
     fn insert(&mut self, key: ImageCacheKey, value: std::sync::Arc<String>) {
         let entry_bytes = value.len();
-        if self.max_entries == 0 || entry_bytes > self.max_bytes {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-        }
-        while !self.order.is_empty()
-            && (self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
-                || self.entries.len() >= self.max_entries)
-        {
-            if let Some(evicted_key) = self.order.pop_front()
-                && let Some(evicted) = self.entries.remove(&evicted_key)
-            {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-            }
-        }
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.insert(key, value);
-        self.order.push_back(key);
+        self.inner.insert_with_size(key, value, entry_bytes);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.len()
     }
 
     #[cfg(test)]
     fn total_bytes(&self) -> usize {
-        self.total_bytes
+        self.inner.total_bytes()
     }
 }
 
@@ -2448,6 +2202,7 @@ mod tests {
     use super::*;
     use crate::ast::commons::YesNo;
     use crate::ast::parse_zpl;
+    use std::collections::{BTreeMap, HashMap};
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
