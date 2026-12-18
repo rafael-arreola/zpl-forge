@@ -10,6 +10,7 @@ pub mod pdf_native;
 pub mod png;
 #[cfg(any(feature = "png", feature = "pdf"))]
 pub(crate) mod symbology;
+pub mod zpl;
 
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8192;
 
@@ -36,7 +37,6 @@ pub(crate) fn bitmap_size(width: u32, height: u32) -> crate::ZplResult<usize> {
     Ok(size)
 }
 
-#[cfg(any(feature = "png", feature = "pdf"))]
 pub(crate) fn parse_hex_color(color: Option<&str>) -> crate::ZplResult<[u8; 3]> {
     let Some(color) = color else {
         return Ok([0, 0, 0]);

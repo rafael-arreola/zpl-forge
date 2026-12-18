@@ -10,11 +10,13 @@ pub trait ZplForgeBackend {
     /// Initializes the rendering surface with the specified dimensions.
     fn setup_page(&mut self, width: f64, height: f64, resolution: f32);
 
-    /// Starts a new page, called between consecutive `^XA...^XZ` blocks.
+    /// Starts a new page, called between consecutive `^XA...^XZ` blocks and
+    /// between entries of `render_pages`.
     ///
     /// Multi-page backends (PDF) finish the current page and begin a fresh
-    /// one with the same dimensions. The default implementation is a no-op,
-    /// which keeps single-surface backends (PNG) drawing on the same canvas.
+    /// one with the same dimensions. Single-surface backends (such as
+    /// `PngBackend`) should override this to return an error rather than
+    /// silently overdrawing on the same canvas.
     fn new_page(&mut self) -> ZplResult<()> {
         Ok(())
     }

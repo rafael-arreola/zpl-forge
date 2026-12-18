@@ -12,11 +12,7 @@ use image::{
     ImageBuffer, Rgb, RgbImage, Rgba, RgbaImage,
     imageops::{overlay, rotate90, rotate180, rotate270},
 };
-use imageproc::drawing::{
-    draw_filled_circle_mut, draw_filled_ellipse_mut, draw_filled_rect_mut, draw_polygon_mut,
-    draw_text_mut,
-};
-use imageproc::point::Point;
+use imageproc::drawing::{draw_filled_rect_mut, draw_text_mut};
 use imageproc::rect::Rect;
 use rxing::common::BitMatrix;
 use rxing::datamatrix::encoder::SymbolShapeHint;
@@ -148,6 +144,131 @@ impl PngBackend {
         Ok(())
     }
 
+    /// Returns whether continuous point `(px, py)` lies inside the rounded
+    /// rectangle `[0, w) x [0, h)` with corner radius `r`.
+    #[inline]
+    fn inside_rounded_rect(px: f32, py: f32, w: f32, h: f32, r: f32) -> bool {
+        if px < 0.0 || py < 0.0 || px >= w || py >= h {
+            return false;
+        }
+        if r <= 0.0 {
+            return true;
+        }
+        let r = r.min(w * 0.5).min(h * 0.5);
+        let dx = if px < r {
+            r - px
+        } else if px > w - r {
+            px - (w - r)
+        } else {
+            0.0
+        };
+        let dy = if py < r {
+            r - py
+        } else if py > h - r {
+            py - (h - r)
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy <= r * r
+    }
+
+    #[inline]
+    fn paint_pixel(&mut self, px: u32, py: u32, color: Rgb<u8>, reverse_print: bool) {
+        let pixel = &mut self.canvas[(px, py)];
+        if reverse_print {
+            pixel.0[0] ^= 255;
+            pixel.0[1] ^= 255;
+            pixel.0[2] ^= 255;
+        } else {
+            *pixel = color;
+        }
+    }
+
+    /// Resolves shape stroke color for `^GB`/`^GC`/`^GE`/`^GD`.
+    ///
+    /// Returns `Ok(None)` for white shapes with `reverse_print` enabled (white
+    /// has no black ink to invert).
+    fn resolve_shape_color(
+        color: char,
+        custom_color: Option<&str>,
+        reverse_print: bool,
+    ) -> ZplResult<Option<Rgb<u8>>> {
+        if let Some(custom) = custom_color {
+            return Ok(Some(Rgb(super::parse_hex_color(Some(custom))?)));
+        }
+        if color == 'W' {
+            return if reverse_print {
+                Ok(None)
+            } else {
+                Ok(Some(Rgb([255, 255, 255])))
+            };
+        }
+        Ok(Some(Rgb([0, 0, 0])))
+    }
+
+    /// Rasterizes a solid or hollow ellipse directly onto the canvas without
+    /// opaque interior fills or temporary buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ellipse_ring(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        thickness: u32,
+        color: char,
+        custom_color: Option<String>,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        Self::validate_draw_bounds(x, y, width, height)?;
+        let Some(draw_color) =
+            Self::resolve_shape_color(color, custom_color.as_deref(), reverse_print)?
+        else {
+            return Ok(());
+        };
+
+        let rx = width as f32 * 0.5;
+        let ry = height as f32 * 0.5;
+        let t = thickness as f32;
+        let has_inner = rx > t && ry > t;
+        let irx = rx - t;
+        let iry = ry - t;
+
+        let (cw, ch) = self.canvas.dimensions();
+        let x_start = x.min(cw);
+        let y_start = y.min(ch);
+        let x_end = x.saturating_add(width).min(cw);
+        let y_end = y.saturating_add(height).min(ch);
+
+        for py in y_start..y_end {
+            let dy = (py - y) as f32 + 0.5 - ry;
+            let ndy2 = (dy / ry) * (dy / ry);
+            let idy2 = if has_inner {
+                (dy / iry) * (dy / iry)
+            } else {
+                2.0
+            };
+            for px in x_start..x_end {
+                let dx = (px - x) as f32 + 0.5 - rx;
+                let ndx = dx / rx;
+                if ndx * ndx + ndy2 > 1.0 {
+                    continue;
+                }
+                if has_inner {
+                    let idx = dx / irx;
+                    if idx * idx + idy2 <= 1.0 {
+                        continue;
+                    }
+                }
+                self.paint_pixel(px, py, draw_color, reverse_print);
+            }
+        }
+        Ok(())
+    }
+
     fn get_text_width(
         &self,
         text: &str,
@@ -167,6 +288,12 @@ impl ZplForgeBackend for PngBackend {
         let w = (width as u32).min(super::MAX_IMAGE_DIMENSION);
         let h = (height as u32).min(super::MAX_IMAGE_DIMENSION);
         self.canvas = ImageBuffer::from_pixel(w, h, Rgb([255, 255, 255]));
+    }
+
+    fn new_page(&mut self) -> ZplResult<()> {
+        Err(ZplError::BackendError(
+            "PngBackend only supports single-page labels; use PdfNativeBackend for multi-page rendering".into(),
+        ))
     }
 
     fn setup_font_manager(&mut self, font_manager: &FontManager) {
@@ -221,6 +348,8 @@ impl ZplForgeBackend for PngBackend {
             ));
         }
         let y_offset = offset as i32;
+        let text = crate::engine::font::normalize_font_text(font, text);
+        let text = text.as_ref();
         let text_w = self.get_text_width(text, font, height, width).max(1);
         let font_h = (layout.cell_h.ceil() as u32).max(1);
         super::validate_raster_dimensions(text_w, font_h)?;
@@ -327,64 +456,77 @@ impl ZplForgeBackend for PngBackend {
         rounding: u32,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let w = max(width, 1);
-        let h = max(height, 1);
+        let w = max(max(width, thickness), 1);
+        let h = max(max(height, thickness), 1);
         let t = thickness;
-        let r = (rounding as f64 * 8.0) as i32;
+        let r_out = (rounding.min(8) as f32 / 8.0) * (w.min(h) as f32 * 0.5);
+        Self::validate_draw_bounds(x, y, w, h)?;
 
-        let (draw_color, clear_color) = if let Some(custom) = custom_color {
-            (
-                Rgb(super::parse_hex_color(Some(&custom))?),
-                Rgb([255, 255, 255]),
-            )
-        } else if color == 'B' {
-            (Rgb([0, 0, 0]), Rgb([255, 255, 255]))
-        } else {
-            (Rgb([255, 255, 255]), Rgb([0, 0, 0]))
+        let Some(draw_color) =
+            Self::resolve_shape_color(color, custom_color.as_deref(), reverse_print)?
+        else {
+            return Ok(());
         };
 
-        let draw_op = |img: &mut RgbImage, px: i32, py: i32| {
-            let draw_rounded_fill =
-                |img: &mut RgbImage, px: i32, py: i32, pw: u32, ph: u32, pr: i32, pc: Rgb<u8>| {
-                    if pw == 0 || ph == 0 {
-                        return;
+        // Compare before doubling: an oversized thickness simply fills the box.
+        let has_inner = t < w.div_ceil(2) && t < h.div_ceil(2);
+        let (cw, ch) = self.canvas.dimensions();
+        let x_start = x.min(cw);
+        let y_start = y.min(ch);
+        let x_end = x.saturating_add(w).min(cw);
+        let y_end = y.saturating_add(h).min(ch);
+
+        if r_out <= 0.0 {
+            if !has_inner {
+                for py in y_start..y_end {
+                    for px in x_start..x_end {
+                        self.paint_pixel(px, py, draw_color, reverse_print);
                     }
-                    if pr <= 0 {
-                        draw_filled_rect_mut(img, Rect::at(px, py).of_size(pw, ph), pc);
+                }
+            } else {
+                let inner_x0 = x.saturating_add(t).min(x_end);
+                let inner_y0 = y.saturating_add(t).min(y_end);
+                let inner_x1 = x.saturating_add(w - t).min(x_end);
+                let inner_y1 = y.saturating_add(h - t).min(y_end);
+                for py in y_start..y_end {
+                    if py < inner_y0 || py >= inner_y1 {
+                        for px in x_start..x_end {
+                            self.paint_pixel(px, py, draw_color, reverse_print);
+                        }
                     } else {
-                        let pr = pr.max(0).min((pw / 2) as i32).min((ph / 2) as i32);
-                        let inner_w = pw.saturating_sub(2 * pr as u32).max(1);
-                        let inner_h = ph.saturating_sub(2 * pr as u32).max(1);
-                        draw_filled_rect_mut(img, Rect::at(px + pr, py).of_size(inner_w, ph), pc);
-                        draw_filled_rect_mut(img, Rect::at(px, py + pr).of_size(pw, inner_h), pc);
-                        draw_filled_circle_mut(img, (px + pr, py + pr), pr, pc);
-                        draw_filled_circle_mut(img, (px + pw as i32 - pr - 1, py + pr), pr, pc);
-                        draw_filled_circle_mut(img, (px + pr, py + ph as i32 - pr - 1), pr, pc);
-                        draw_filled_circle_mut(
-                            img,
-                            (px + pw as i32 - pr - 1, py + ph as i32 - pr - 1),
-                            pr,
-                            pc,
-                        );
+                        for px in x_start..inner_x0 {
+                            self.paint_pixel(px, py, draw_color, reverse_print);
+                        }
+                        for px in inner_x1..x_end {
+                            self.paint_pixel(px, py, draw_color, reverse_print);
+                        }
                     }
-                };
-
-            draw_rounded_fill(img, px, py, w, h, r, draw_color);
-            // Compare before doubling: an oversized thickness simply fills the box.
-            if t < w.div_ceil(2) && t < h.div_ceil(2) {
-                draw_rounded_fill(
-                    img,
-                    px + t as i32,
-                    py + t as i32,
-                    w - t * 2,
-                    h - t * 2,
-                    (r - t as i32).max(0),
-                    clear_color,
-                );
+                }
             }
-        };
+            return Ok(());
+        }
 
-        self.draw_wrapper(x, y, w, h, reverse_print, draw_op)
+        let wf = w as f32;
+        let hf = h as f32;
+        let tf = t as f32;
+        let iw = (w.saturating_sub(t.saturating_mul(2))) as f32;
+        let ih = (h.saturating_sub(t.saturating_mul(2))) as f32;
+        let r_in = (r_out - tf).max(0.0);
+
+        for py in y_start..y_end {
+            let cy = (py - y) as f32 + 0.5;
+            for px in x_start..x_end {
+                let cx = (px - x) as f32 + 0.5;
+                if !Self::inside_rounded_rect(cx, cy, wf, hf, r_out) {
+                    continue;
+                }
+                if has_inner && Self::inside_rounded_rect(cx - tf, cy - tf, iw, ih, r_in) {
+                    continue;
+                }
+                self.paint_pixel(px, py, draw_color, reverse_print);
+            }
+        }
+        Ok(())
     }
 
     fn draw_graphic_circle(
@@ -393,32 +535,26 @@ impl ZplForgeBackend for PngBackend {
         y: u32,
         radius: u32,
         thickness: u32,
-        _color: char,
+        color: char,
         custom_color: Option<String>,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let color = Rgb(super::parse_hex_color(custom_color.as_deref())?);
-        let clear_color = Rgb([255, 255, 255]);
+        if radius == 0 {
+            return Ok(());
+        }
         let diameter = radius
             .checked_mul(2)
             .ok_or_else(|| ZplError::BackendError("Circle dimensions overflow".into()))?;
-
-        let draw_op = |img: &mut RgbImage, px: i32, py: i32| {
-            let center_x = px + radius as i32;
-            let center_y = py + radius as i32;
-            draw_filled_circle_mut(img, (center_x, center_y), radius as i32, color);
-
-            if radius > thickness {
-                draw_filled_circle_mut(
-                    img,
-                    (center_x, center_y),
-                    (radius - thickness) as i32,
-                    clear_color,
-                );
-            }
-        };
-
-        self.draw_wrapper(x, y, diameter, diameter, reverse_print, draw_op)
+        self.draw_ellipse_ring(
+            x,
+            y,
+            diameter,
+            diameter,
+            thickness,
+            color,
+            custom_color,
+            reverse_print,
+        )
     }
 
     fn draw_graphic_ellipse(
@@ -428,27 +564,20 @@ impl ZplForgeBackend for PngBackend {
         width: u32,
         height: u32,
         thickness: u32,
-        _color: char,
+        color: char,
         custom_color: Option<String>,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let color = Rgb(super::parse_hex_color(custom_color.as_deref())?);
-        let clear_color = Rgb([255, 255, 255]);
-
-        let draw_op = |img: &mut RgbImage, px: i32, py: i32| {
-            let rx = (width / 2) as i32;
-            let ry = (height / 2) as i32;
-            let center_x = px + rx;
-            let center_y = py + ry;
-            draw_filled_ellipse_mut(img, (center_x, center_y), rx, ry, color);
-
-            if thickness < rx as u32 && thickness < ry as u32 {
-                let t = thickness as i32;
-                draw_filled_ellipse_mut(img, (center_x, center_y), rx - t, ry - t, clear_color);
-            }
-        };
-
-        self.draw_wrapper(x, y, width, height, reverse_print, draw_op)
+        self.draw_ellipse_ring(
+            x,
+            y,
+            width,
+            height,
+            thickness,
+            color,
+            custom_color,
+            reverse_print,
+        )
     }
 
     fn draw_graphic_field(
@@ -829,42 +958,44 @@ impl ZplForgeBackend for PngBackend {
         diagonal_orientation: char,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let draw_color = if custom_color.is_some() {
-            Rgb(super::parse_hex_color(custom_color.as_deref())?)
-        } else if color == 'W' {
-            Rgb([255, 255, 255])
-        } else {
-            Rgb([0, 0, 0])
+        let Some(draw_color) =
+            Self::resolve_shape_color(color, custom_color.as_deref(), reverse_print)?
+        else {
+            return Ok(());
         };
 
         let w = max(width, 1);
         let h = max(height, 1);
         let t = max(thickness, 1).min(w);
+        Self::validate_draw_bounds(x, y, w, h)?;
 
-        let draw_op = move |img: &mut RgbImage, px: i32, py: i32| {
-            let (w, h, t) = (w as i32, h as i32, t as i32);
-            // Filled parallelogram with horizontal thickness `t`.
-            let pts = if diagonal_orientation == 'L' {
-                // '\' top-left → bottom-right
-                [
-                    Point::new(px, py),
-                    Point::new(px + t, py),
-                    Point::new(px + w, py + h),
-                    Point::new(px + w - t, py + h),
-                ]
+        let (cw, ch) = self.canvas.dimensions();
+        let x_start = x.min(cw);
+        let y_start = y.min(ch);
+        let x_end = x.saturating_add(w).min(cw);
+        let y_end = y.saturating_add(h).min(ch);
+
+        let wf = w as f32;
+        let hf = h as f32;
+        let tf = t as f32;
+        let span = wf - tf;
+
+        for py in y_start..y_end {
+            let cy = (py - y) as f32 + 0.5;
+            let x_left = if diagonal_orientation == 'L' {
+                (cy / hf) * span
             } else {
-                // '/' bottom-left → top-right
-                [
-                    Point::new(px, py + h),
-                    Point::new(px + t, py + h),
-                    Point::new(px + w, py),
-                    Point::new(px + w - t, py),
-                ]
+                ((hf - cy) / hf) * span
             };
-            draw_polygon_mut(img, &pts, draw_color);
-        };
-
-        self.draw_wrapper(x, y, w, h, reverse_print, draw_op)
+            let x_right = x_left + tf;
+            for px in x_start..x_end {
+                let cx = (px - x) as f32 + 0.5;
+                if cx >= x_left && cx <= x_right {
+                    self.paint_pixel(px, py, draw_color, reverse_print);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn finalize(&mut self) -> ZplResult<Vec<u8>> {
@@ -1181,14 +1312,15 @@ impl PngBackend {
             let top = height.saturating_sub(h);
             let lx = i as u32 * pitch;
             let rect = match orientation {
-                'R' => Rect::at(x as i32 + top as i32, y as i32 + lx as i32).of_size(h, bar_w),
+                'R' => Rect::at(x as i32 + (height - h - top) as i32, y as i32 + lx as i32)
+                    .of_size(h, bar_w),
                 'I' => Rect::at(
                     x as i32 + (full_w - lx - bar_w) as i32,
                     y as i32 + (height - h - top) as i32,
                 )
                 .of_size(bar_w, h),
                 'B' => Rect::at(
-                    x as i32 + (height - h - top) as i32,
+                    x as i32 + top as i32,
                     y as i32 + (full_w - lx - bar_w) as i32,
                 )
                 .of_size(h, bar_w),
@@ -1207,7 +1339,7 @@ impl PngBackend {
             let text_y = if interpretation_line_above == 'Y' {
                 y.saturating_sub(text_h + gap)
             } else {
-                y.checked_add(height)
+                y.checked_add(draw_h)
                     .and_then(|v| v.checked_add(gap))
                     .ok_or_else(|| {
                         ZplError::BackendError("POSTNET text coordinates overflow".into())
@@ -1215,8 +1347,8 @@ impl PngBackend {
             };
             let digits: String = data.chars().filter(|c| c.is_ascii_digit()).collect();
             let text_width = self.get_text_width(&digits, font_char, Some(text_h), Some(text_w));
-            let text_x = if full_w > text_width {
-                x.checked_add((full_w - text_width) / 2).ok_or_else(|| {
+            let text_x = if draw_w > text_width {
+                x.checked_add((draw_w - text_width) / 2).ok_or_else(|| {
                     ZplError::BackendError("POSTNET text coordinates overflow".into())
                 })?
             } else {
@@ -1236,5 +1368,112 @@ impl PngBackend {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_canvas(w: u32, h: u32) -> PngBackend {
+        let mut backend = PngBackend::new();
+        backend.setup_page(w as f64, h as f64, 203.0);
+        backend.setup_font_manager(&FontManager::default());
+        backend
+    }
+
+    #[test]
+    fn new_page_returns_error_instead_of_overdrawing() {
+        let mut backend = new_canvas(100, 100);
+        let err = backend.new_page().unwrap_err();
+        assert!(err.to_string().contains("single-page"));
+    }
+
+    #[test]
+    fn hollow_shapes_keep_interior_transparent() {
+        let mut b = new_canvas(120, 120);
+        // Paint a colored background block so opaque white clears would be caught.
+        b.draw_graphic_box(0, 0, 120, 120, 120, 'B', Some("FF0000".into()), 0, false)
+            .unwrap();
+
+        // Hollow box, circle, and ellipse with black border.
+        b.draw_graphic_box(10, 10, 40, 40, 3, 'B', None, 0, false)
+            .unwrap();
+        b.draw_graphic_circle(60, 10, 20, 3, 'B', None, false)
+            .unwrap();
+        b.draw_graphic_ellipse(10, 60, 61, 41, 3, 'B', None, false)
+            .unwrap();
+
+        assert_eq!(b.canvas[(10, 10)].0, [0, 0, 0]);
+        assert_eq!(b.canvas[(30, 30)].0, [255, 0, 0]); // box interior untouched
+        assert_eq!(b.canvas[(80, 30)].0, [255, 0, 0]); // circle interior untouched
+        assert_eq!(b.canvas[(40, 80)].0, [255, 0, 0]); // ellipse interior untouched
+    }
+
+    #[test]
+    fn box_line_clamping_and_rounding_formula() {
+        let mut b = new_canvas(100, 100);
+        // Vertical line with width=0, thickness=5 should render 5px wide.
+        b.draw_graphic_box(10, 10, 0, 40, 5, 'B', None, 0, false)
+            .unwrap();
+        for dx in 0..5 {
+            assert_eq!(b.canvas[(10 + dx, 25)].0, [0, 0, 0]);
+        }
+        assert_eq!(b.canvas[(15, 25)].0, [255, 255, 255]);
+
+        // Rounding=8 on 40x40 square gives radius=20 (corners cut off).
+        let mut r = new_canvas(60, 60);
+        r.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 8, false)
+            .unwrap();
+        assert_eq!(r.canvas[(10, 10)].0, [255, 255, 255]);
+        assert_eq!(r.canvas[(30, 10)].0, [0, 0, 0]);
+    }
+
+    #[test]
+    fn white_shapes_never_fill_interior_black() {
+        let mut b = new_canvas(80, 80);
+        b.draw_graphic_box(0, 0, 80, 80, 80, 'B', Some("00FF00".into()), 0, false)
+            .unwrap();
+        b.draw_graphic_box(5, 5, 30, 30, 3, 'W', None, 0, false)
+            .unwrap();
+        assert_eq!(b.canvas[(5, 5)].0, [255, 255, 255]);
+        assert_eq!(b.canvas[(20, 20)].0, [0, 255, 0]);
+
+        // White + ^FR must not invert the interior black.
+        b.draw_graphic_box(40, 5, 30, 30, 3, 'W', None, 0, true)
+            .unwrap();
+        assert_eq!(b.canvas[(55, 20)].0, [0, 255, 0]);
+        b.draw_graphic_circle(5, 40, 15, 3, 'W', None, false)
+            .unwrap();
+        assert_eq!(b.canvas[(20, 55)].0, [0, 255, 0]);
+        b.draw_graphic_ellipse(40, 40, 30, 20, 3, 'W', None, false)
+            .unwrap();
+        assert_eq!(b.canvas[(55, 50)].0, [0, 255, 0]);
+    }
+
+    #[test]
+    fn postnet_rotated_short_bars_match_transform_1d_bar() {
+        // Height 40, short_h = round(40 * 0.4) = 16, top = 24.
+        // 'R' (90 deg CW): short bars sit at the LEFT edge (x = 0).
+        let mut br = new_canvas(100, 300);
+        br.draw_postnet(10, 10, 'R', 40, 2, "12345", false, 'N', 'N')
+            .unwrap();
+        // 'B' (270 deg CW): short bars sit at the RIGHT edge (x = top = 24).
+        let mut bb = new_canvas(100, 300);
+        bb.draw_postnet(10, 10, 'B', 40, 2, "12345", false, 'N', 'N')
+            .unwrap();
+
+        // Check first data bar (after frame bar): '1' = 00011 -> bar index 1 is short.
+        let (bar_w, gap) = symbology::postnet_pitch(2);
+        let pitch = bar_w + gap;
+        let y_r = 10 + pitch;
+        assert_eq!(br.canvas[(10, y_r)].0, [0, 0, 0]); // left edge black in 'R'
+        assert_eq!(br.canvas[(10 + 39, y_r)].0, [255, 255, 255]); // right edge white in 'R'
+
+        let bars = symbology::postnet_bars("12345");
+        let full_w = bars.len() as u32 * pitch - gap;
+        let y_b = 10 + (full_w - pitch - bar_w);
+        assert_eq!(bb.canvas[(10, y_b)].0, [255, 255, 255]); // left edge white in 'B'
+        assert_eq!(bb.canvas[(10 + 39, y_b)].0, [0, 0, 0]); // right edge black in 'B'
     }
 }

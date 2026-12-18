@@ -28,6 +28,13 @@ pub enum Command {
         length: Option<u32>,
     },
 
+    /// ^PW - Print Width
+    /// Sets the label width in dots.
+    PrintWidth {
+        /// Label width in dots
+        width: Option<u32>,
+    },
+
     /// ^FO - Field Origin
     /// Sets the top-left corner of the field area relative to the Label Home.
     FieldOrigin {
@@ -35,6 +42,8 @@ pub enum Command {
         x: Option<u32>,
         /// Y coordinate (in dots)
         y: Option<u32>,
+        /// Optional justification (0=left, 1=right, 2=auto)
+        justification: Option<u32>,
     },
 
     /// ^FT - Field Typeset
@@ -44,6 +53,17 @@ pub enum Command {
         x: Option<u32>,
         /// Y coordinate (in dots)
         y: Option<u32>,
+        /// Optional justification (0=left, 1=right, 2=auto)
+        justification: Option<u32>,
+    },
+
+    /// ^FW - Field Orientation
+    /// Sets the default orientation and justification for subsequent fields.
+    FieldOrientation {
+        /// Default orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Optional default justification (0=left, 1=right, 2=auto)
+        justification: Option<u32>,
     },
 
     /// ^FS - Field Separator
@@ -77,11 +97,24 @@ pub enum Command {
         width: Option<u32>,
     },
 
+    /// ^A@ - Use Font Name to Call Font
+    /// Selects a font by stored name/path (`^A@o,h,w,d:o.x`).
+    FontByName {
+        /// Field orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Character height in dots
+        height: Option<u32>,
+        /// Character width in dots
+        width: Option<u32>,
+        /// Stored font name (e.g., `E:FONT.TTF`)
+        name: Option<String>,
+    },
+
     /// ^CF - Change Default Font
     /// Sets the default alphanumeric font.
     FontSpec {
-        /// Font name/letter
-        font_name: char,
+        /// Optional font name/letter (omitted keeps current default)
+        font_name: Option<char>,
         /// Character height
         height: Option<u32>,
         /// Character width
@@ -95,6 +128,13 @@ pub enum Command {
         data: String,
     },
 
+    /// ^FV - Field Variable Data
+    /// Defines variable data for a stored format field.
+    FieldVariableData {
+        /// Variable field data string
+        data: String,
+    },
+
     /// ^FB - Field Block
     /// Formats a block of text within a defined rectangle.
     FieldBlock {
@@ -102,8 +142,8 @@ pub enum Command {
         width: Option<u32>,
         /// Maximum number of lines
         max_lines: Option<u32>,
-        /// Extra space between lines
-        line_spacing: Option<u32>,
+        /// Extra space between lines (signed, -9999..9999)
+        line_spacing: Option<i32>,
         /// Text justification (L, C, R, J)
         justification: Option<Justification>,
         /// Indentation for the second line onwards
@@ -111,10 +151,12 @@ pub enum Command {
     },
 
     /// ^CI - Change International Font/Encoding
-    /// Changes the character set or international encoding.
+    /// Changes the character set or international encoding, with optional remap pairs.
     ChangeIntFont {
         /// Character set identifier
         charset: Option<u32>,
+        /// Optional `(source, destination)` character remapping pairs
+        remaps: Vec<(u32, u32)>,
     },
 
     /// ^FR - Field Reverse Print
@@ -124,10 +166,10 @@ pub enum Command {
     /// ^GB - Graphic Box
     /// Draws boxes or lines.
     GraphicBox {
-        /// Box width
-        width: u32,
-        /// Box height
-        height: u32,
+        /// Box width (omitted defaults to thickness)
+        width: Option<u32>,
+        /// Box height (omitted defaults to thickness)
+        height: Option<u32>,
         /// Border thickness
         border_thickness: Option<u32>,
         /// Line color (B=Black, W=White)
@@ -300,7 +342,7 @@ pub enum Command {
     },
 
     /// ^BX - Data Matrix Barcode
-    /// Two-dimensional Data Matrix Barcode.
+    /// Two-dimensional Data Matrix Barcode (`^BXo,h,s,c,r,f,g,a`).
     DataMatrix {
         /// Orientation
         orientation: Option<char>,
@@ -312,6 +354,12 @@ pub enum Command {
         columns: Option<u32>,
         /// Rows to encode
         rows: Option<u32>,
+        /// Format ID (1-6)
+        format_id: Option<u32>,
+        /// Escape sequence control character
+        escape_char: Option<char>,
+        /// Aspect ratio (1=square, 2=rectangular)
+        aspect_ratio: Option<u32>,
     },
 
     /// ^B7 - PDF417 Barcode
@@ -381,9 +429,59 @@ pub enum Command {
         indicator: Option<char>,
     },
 
+    /// ~DG / ^DG - Download Graphic
+    /// Stores a monochrome graphic in printer memory for recall with `^XG`.
+    DownloadGraphic {
+        /// Graphic name (`d:o.x`, e.g. `R:LOGO.GRF`)
+        name: String,
+        /// Total uncompressed bytes in the graphic
+        total_bytes: u32,
+        /// Number of bytes per row
+        bytes_per_row: u32,
+        /// Encoded graphic data (ASCII hex / Zebra RLE / `:Z64:` / `:B64:`)
+        data: String,
+    },
+
+    /// ^XG - Recall Graphic
+    /// Recalls a graphic previously downloaded with `~DG`/`^DG`.
+    RecallGraphic {
+        /// Graphic name (`d:o.x`)
+        name: String,
+        /// Horizontal magnification factor (1-10)
+        mx: Option<u32>,
+        /// Vertical magnification factor (1-10)
+        my: Option<u32>,
+    },
+
+    /// ^PQ - Print Quantity
+    /// Controls print quantity, pause, and replicate counts.
+    PrintQuantity {
+        /// Total quantity of labels to print
+        quantity: Option<u32>,
+        /// Pause and cut value
+        pause_count: Option<u32>,
+        /// Replicates of each serial number
+        replicates: Option<u32>,
+        /// Override pause count (Y/N)
+        override_pause: Option<YesNo>,
+        /// Cut on error label (Y/N)
+        cut_on_error: Option<YesNo>,
+    },
+
+    /// ^SN - Serialization Data
+    /// Generates sequential numbers across repeated labels.
+    Serialization {
+        /// Starting value
+        starting_value: Option<String>,
+        /// Increment/decrement value
+        increment: Option<i32>,
+        /// Add leading zeros (Y/N)
+        leading_zeros: Option<YesNo>,
+    },
+
     /// Unsupported or unknown command
     UnsupportedCommand {
-        /// Command code (e.g., ^XY)
+        /// Command code (e.g., ^XY, ~SD)
         command: String,
         /// Raw command arguments
         args: String,

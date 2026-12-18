@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::{ZplError, ZplResult};
@@ -52,19 +53,30 @@ struct BitmapCell {
     base_w: f32,
     cell_w: f32,
     baseline: f32,
+    /// `true` for Zebra proportional bitmap fonts (P-V), where `base_w` is the
+    /// widest glyph box and horizontal advance varies per character.
+    proportional: bool,
 }
 
-/// Zebra bitmap font matrices for identifiers A-H. Other identifiers are
-/// treated as scalable fonts.
+/// Zebra bitmap font matrices for fixed-width identifiers A-H and proportional
+/// identifiers P-V. Other identifiers are treated as scalable fonts.
 fn bitmap_cell(font_char: char) -> Option<BitmapCell> {
-    let (base_h, base_w, cell_w, baseline) = match font_char {
-        'A' => (9.0, 5.0, 6.0, 7.0),
-        'B' => (11.0, 7.0, 9.0, 11.0),
-        'C' | 'D' => (18.0, 10.0, 12.0, 14.0),
-        'E' => (28.0, 15.0, 20.0, 23.0),
-        'F' => (26.0, 13.0, 16.0, 21.0),
-        'G' => (60.0, 40.0, 48.0, 48.0),
-        'H' => (21.0, 13.0, 19.0, 21.0),
+    let (base_h, base_w, cell_w, baseline, proportional) = match font_char {
+        'A' => (9.0, 5.0, 6.0, 7.0, false),
+        'B' => (11.0, 7.0, 9.0, 11.0, false),
+        'C' | 'D' => (18.0, 10.0, 12.0, 14.0, false),
+        'E' => (28.0, 15.0, 20.0, 23.0, false),
+        'F' => (26.0, 13.0, 16.0, 21.0, false),
+        'G' => (60.0, 40.0, 48.0, 48.0, false),
+        'H' => (21.0, 13.0, 19.0, 21.0, false),
+        // Zebra built-in proportional U-L-D fonts at 203 dpi (8 dpmm).
+        'P' => (20.0, 18.0, 18.0, 16.0, true),
+        'Q' => (28.0, 24.0, 24.0, 22.0, true),
+        'R' => (35.0, 31.0, 31.0, 28.0, true),
+        'S' => (40.0, 35.0, 35.0, 32.0, true),
+        'T' => (48.0, 42.0, 42.0, 38.0, true),
+        'U' => (59.0, 53.0, 53.0, 47.0, true),
+        'V' => (80.0, 71.0, 71.0, 64.0, true),
         _ => return None,
     };
     Some(BitmapCell {
@@ -72,7 +84,19 @@ fn bitmap_cell(font_char: char) -> Option<BitmapCell> {
         base_w,
         cell_w,
         baseline,
+        proportional,
     })
+}
+
+/// Applies font-specific text normalization before measuring or rendering.
+///
+/// Zebra built-in bitmap font `'B'` is uppercase-only.
+pub(crate) fn normalize_font_text(font_char: char, text: &str) -> Cow<'_, str> {
+    if font_char == 'B' && text.chars().any(char::is_lowercase) {
+        Cow::Owned(text.to_uppercase())
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// Normalization metrics extracted once per registered font, in font units.
@@ -124,12 +148,16 @@ pub(crate) struct TextLayout {
     pub px: PxScale,
     /// Distance from the top of the ZPL character cell to the baseline.
     /// Capital letters render from the cell top down to this line.
+    #[cfg(any(feature = "png", feature = "pdf"))]
     pub baseline: f32,
     /// Em size in dots, horizontal (vector backends: PDF text matrix).
+    #[cfg(feature = "pdf")]
     pub em_x: f32,
     /// Em size in dots, vertical.
+    #[cfg(feature = "pdf")]
     pub em_y: f32,
     /// Total character-cell height in dots (rotation anchors, reverse boxes).
+    #[cfg(any(feature = "png", feature = "pdf"))]
     pub cell_h: f32,
 }
 
@@ -144,6 +172,7 @@ pub(crate) struct TextLayout {
 ///
 /// Returning the font A cell dimensions lets [`FontManager::text_layout`]
 /// recover a magnification of exactly `module_width`.
+#[cfg(any(feature = "png", feature = "pdf"))]
 pub(crate) fn interpretation_metrics(module_width: u32) -> (char, u32, u32, u32) {
     let mag = module_width.max(1);
     let cell = bitmap_cell('A').expect("font A has a bitmap cell");
@@ -157,6 +186,7 @@ pub(crate) fn interpretation_metrics(module_width: u32) -> (char, u32, u32, u32)
 
 /// Vertical gap in dots between the bottom of the bars and the top of the
 /// interpretation line. Measured constant across `^BY` module widths.
+#[cfg(any(feature = "png", feature = "pdf"))]
 const INTERPRETATION_GAP: u32 = 6;
 
 /// Manages fonts and their mapping to ZPL font identifiers.
@@ -228,20 +258,39 @@ impl FontManager {
         }
     }
 
-    /// Resolves a ZPL font identifier (falling back to font '0') and computes
-    /// the Zebra-calibrated [`TextLayout`] for the given `^A` height/width.
+    /// Resolves a ZPL font identifier to its internal font name, falling back
+    /// to ZPL II default font `'A'` when unmapped.
+    pub(crate) fn resolve_font_name(&self, font_char: char) -> Option<&str> {
+        let mut buf = [0; 4];
+        let key = font_char.encode_utf8(&mut buf);
+        self.font_map
+            .get(key)
+            .or_else(|| self.font_map.get("A"))
+            .map(|s| s.as_str())
+    }
+
+    /// Resolves raw TTF/OTF bytes for a ZPL font identifier, falling back to
+    /// ZPL II default font `'A'` when unmapped.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn resolve_font_bytes(&self, font_char: char) -> Option<&[u8]> {
+        let name = self.resolve_font_name(font_char)?;
+        self.font_bytes.get(name).map(|v| v.as_slice())
+    }
+
+    /// Resolves a ZPL font identifier (falling back to ZPL II default font `'A'`)
+    /// and computes the Zebra-calibrated [`TextLayout`] for the given `^A`
+    /// height/width.
     ///
-    /// Bitmap identifiers (A-H) use integer cell magnification like real
-    /// printers; every other identifier uses the scalable-font model.
+    /// Bitmap identifiers (A-H, P-V) use integer cell magnification clamped to
+    /// `1..=10` like real printers; every other identifier uses the
+    /// scalable-font model.
     pub(crate) fn text_layout(
         &self,
         font_char: char,
         height: Option<u32>,
         width: Option<u32>,
     ) -> Option<(&FontArc, TextLayout)> {
-        let mut buf = [0; 4];
-        let key = font_char.encode_utf8(&mut buf);
-        let name = self.font_map.get(key).or_else(|| self.font_map.get("0"))?;
+        let name = self.resolve_font_name(font_char)?;
         let font = self.font_index.get(name)?;
         let metrics = self
             .font_metrics
@@ -251,17 +300,21 @@ impl FontManager {
 
         let h = height.unwrap_or(DEFAULT_FONT_HEIGHT).max(1) as f32;
 
-        let (em_x, em_y, baseline, cell_h) = if let Some(cell) = bitmap_cell(font_char) {
-            // Bitmap fonts magnify a fixed dot matrix by integer factors.
-            let mag_h = (h / cell.base_h).round().max(1.0);
+        let (em_x, em_y, _baseline, _cell_h) = if let Some(cell) = bitmap_cell(font_char) {
+            // Bitmap fonts magnify a fixed dot matrix by integer factors 1..=10.
+            let mag_h = (h / cell.base_h).floor().clamp(1.0, 10.0);
             let mag_w = match width {
-                Some(w) if w > 0 => (w as f32 / cell.base_w).round().max(1.0),
+                Some(w) if w > 0 => (w as f32 / cell.base_w).floor().clamp(1.0, 10.0),
                 _ => mag_h,
             };
             let cap_px = cell.baseline * mag_h;
-            let advance_px = cell.cell_w * mag_w;
             let em_y = cap_px * metrics.units_per_em / metrics.cap_height;
-            let em_x = advance_px * metrics.units_per_em / metrics.advance;
+            let em_x = if cell.proportional {
+                em_y * (mag_w / mag_h)
+            } else {
+                let advance_px = cell.cell_w * mag_w;
+                advance_px * metrics.units_per_em / metrics.advance
+            };
             (em_x, em_y, cap_px, cell.base_h * mag_h)
         } else {
             // Scalable fonts: caps span SCALABLE_CAP_RATIO of the ^A height.
@@ -292,10 +345,14 @@ impl FontManager {
             font,
             TextLayout {
                 px,
-                baseline,
+                #[cfg(any(feature = "png", feature = "pdf"))]
+                baseline: _baseline,
+                #[cfg(feature = "pdf")]
                 em_x,
+                #[cfg(feature = "pdf")]
                 em_y,
-                cell_h,
+                #[cfg(any(feature = "png", feature = "pdf"))]
+                cell_h: _cell_h,
             },
         ))
     }
@@ -312,6 +369,7 @@ impl FontManager {
         let Some((font, layout)) = self.text_layout(font_char, height, width) else {
             return 0;
         };
+        let text = normalize_font_text(font_char, text);
         let scaled = font.as_scaled(layout.px);
         let mut w = 0.0_f32;
         let mut last = None;
@@ -390,5 +448,64 @@ impl FontManager {
                 self.font_map.insert(key.to_string(), name.to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_metrics_include_proportional_p_through_v() {
+        let expected = [
+            ('P', 20.0, 18.0, 16.0),
+            ('Q', 28.0, 24.0, 22.0),
+            ('R', 35.0, 31.0, 28.0),
+            ('S', 40.0, 35.0, 32.0),
+            ('T', 48.0, 42.0, 38.0),
+            ('U', 59.0, 53.0, 47.0),
+            ('V', 80.0, 71.0, 64.0),
+        ];
+        for (ch, h, w, base) in expected {
+            let cell = bitmap_cell(ch).unwrap_or_else(|| panic!("missing bitmap cell for {ch}"));
+            assert_eq!(cell.base_h, h);
+            assert_eq!(cell.base_w, w);
+            assert_eq!(cell.baseline, base);
+            assert!(cell.proportional);
+        }
+        assert!(!bitmap_cell('A').unwrap().proportional);
+    }
+
+    #[test]
+    fn font_b_normalizes_to_uppercase() {
+        assert_eq!(normalize_font_text('B', "abC123"), "ABC123");
+        assert_eq!(normalize_font_text('A', "abC123"), "abC123");
+        let fm = FontManager::default();
+        assert_eq!(
+            fm.measure_text('B', Some(22), Some(14), "hello"),
+            fm.measure_text('B', Some(22), Some(14), "HELLO")
+        );
+    }
+
+    #[test]
+    fn bitmap_magnification_floors_and_clamps_1_to_10() {
+        let fm = FontManager::default();
+        // Font A has base_h=9. 17/9 = 1.88 -> floor = 1 (not round = 2).
+        let (_, lay_1x) = fm.text_layout('A', Some(9), None).unwrap();
+        let (_, lay_17) = fm.text_layout('A', Some(17), None).unwrap();
+        assert_eq!(lay_17.px.y, lay_1x.px.y);
+
+        // 200/9 = 22.2 -> clamped to 10.
+        let (_, lay_10x) = fm.text_layout('A', Some(90), None).unwrap();
+        let (_, lay_200) = fm.text_layout('A', Some(200), None).unwrap();
+        assert_eq!(lay_200.px.y, lay_10x.px.y);
+    }
+
+    #[test]
+    fn unmapped_font_falls_back_to_font_a() {
+        let fm = FontManager::default();
+        assert_eq!(fm.resolve_font_name('\0'), fm.get_font_name("A"));
+        assert_eq!(fm.resolve_font_name('?'), Some("Iosevka Term Slab"));
+        assert_eq!(fm.resolve_font_name('0'), Some("TeX Gyre Heros Cn"));
     }
 }

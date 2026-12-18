@@ -1,20 +1,56 @@
+use std::collections::HashMap;
+
 use super::{common, state};
 use crate::ast::cmd;
 use crate::tools;
 use crate::{ZplError, ZplResult};
 
 /// `^BY` wide:narrow ratio applied when a label never sets one.
-///
-/// The ZPL default is 3.0. Two-width symbologies rendered at the encoder's own
-/// fixed ratio instead, which made Code 39 come out 23% too narrow whenever
-/// `^BY` was omitted.
 const DEFAULT_BAR_RATIO: f64 = 3.0;
 
-/// Decodes `^FH` bytes before interpreting UTF-8 selected by `^CI28`.
+/// Metadata extracted during instruction building (label size + per-instruction `^FT` flags).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LabelMetadata {
+    pub print_width: Option<u32>,
+    pub label_length: Option<u32>,
+    /// Parallel to `instructions`: `true` if the instruction was positioned with `^FT`.
+    pub typeset_flags: Vec<bool>,
+}
+
+/// Stored graphic downloaded via `~DG` / `^DG` and recalled by `^XG`.
+struct StoredGraphic {
+    width: u32,
+    height: u32,
+    bytes_per_row: usize,
+    data: Vec<u8>,
+}
+
+/// Maps Windows-1252 (`^CI27`) bytes `0x80..=0x9F` to their Unicode code points.
+fn cp1252_to_char(byte: u8) -> char {
+    const HIGH_TABLE: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    if (0x80..=0x9F).contains(&byte) {
+        HIGH_TABLE[(byte - 0x80) as usize]
+    } else {
+        byte as char
+    }
+}
+
+/// Decodes `^FH` hex escape sequences in a static literal slice according to `^CI` charset.
+///
+/// Supported charsets:
+/// - `0` (USA / ISO-8859-1 byte-to-Unicode)
+/// - `27` (Windows-1252 / CP1252)
+/// - `28` (UTF-8 multi-byte)
 fn unescape_hex(data: &str, indicator: char, charset: u32) -> ZplResult<String> {
-    if !matches!(charset, 0 | 28) {
+    if !matches!(charset, 0 | 27 | 28) {
         return Err(ZplError::InstructionError(format!(
-            "Hex field decoding does not support ^CI{charset}; use ^CI28 for UTF-8"
+            "Hex field decoding does not support ^CI{charset}; supported: ^CI0, ^CI27, ^CI28"
         )));
     }
     let mut result = Vec::with_capacity(data.len());
@@ -36,10 +72,14 @@ fn unescape_hex(data: &str, indicator: char, charset: u32) -> ZplResult<String> 
                     ZplError::InstructionError(format!("Invalid hex escape: {error}"))
                 })?;
                 chars = lookahead;
-                if charset == 28 {
-                    result.push(byte);
-                } else {
-                    result.extend_from_slice((byte as char).encode_utf8(&mut buffer).as_bytes());
+                match charset {
+                    28 => result.push(byte),
+                    27 => result.extend_from_slice(
+                        cp1252_to_char(byte).encode_utf8(&mut buffer).as_bytes(),
+                    ),
+                    _ => {
+                        result.extend_from_slice((byte as char).encode_utf8(&mut buffer).as_bytes())
+                    }
                 }
                 continue;
             }
@@ -50,88 +90,243 @@ fn unescape_hex(data: &str, indicator: char, charset: u32) -> ZplResult<String> 
         .map_err(|error| ZplError::InstructionError(format!("Invalid UTF-8 field data: {error}")))
 }
 
+/// Decodes `^FH` escape sequences ONLY in static literal segments outside `{{var}}` placeholders.
+///
+/// Unified `^FH` + `{{var}}` rule (shared with `src/forge/zpl.rs`):
+/// 1. `{{...}}` placeholders are copied verbatim so substituted variable values are never
+///    double-decoded as `^FH` hex escapes.
+/// 2. Static literal text outside `{{...}}` is decoded using the active `^CI` charset (`0`, `27`, `28`).
+pub(crate) fn unescape_hex_template(
+    data: &str,
+    indicator: char,
+    charset: u32,
+) -> ZplResult<String> {
+    if !data.contains("{{") {
+        return unescape_hex(data, indicator, charset);
+    }
+
+    let mut out = String::with_capacity(data.len());
+    let mut rest = data;
+    while let Some(start) = rest.find("{{") {
+        if let Some(rel_end) = rest[start + 2..].find("}}") {
+            let static_part = &rest[..start];
+            if !static_part.is_empty() {
+                out.push_str(&unescape_hex(static_part, indicator, charset)?);
+            }
+            let end = start + 2 + rel_end + 2;
+            out.push_str(&rest[start..end]);
+            rest = &rest[end..];
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        out.push_str(&unescape_hex(rest, indicator, charset)?);
+    }
+    Ok(out)
+}
+
+/// Scales a 1-bpp monochrome bitmap by integer magnification factors `(mx, my)` (clamped to `1..=10`).
+fn magnify_bitmap(stored: &StoredGraphic, mx: u32, my: u32) -> ZplResult<(u32, u32, Vec<u8>)> {
+    let mx = mx.clamp(1, 10);
+    let my = my.clamp(1, 10);
+    if mx == 1 && my == 1 {
+        return Ok((stored.width, stored.height, stored.data.clone()));
+    }
+    let out_w = stored
+        .width
+        .checked_mul(mx)
+        .ok_or_else(|| ZplError::SecurityLimitExceeded("^XG width overflow".into()))?;
+    let out_h = stored
+        .height
+        .checked_mul(my)
+        .ok_or_else(|| ZplError::SecurityLimitExceeded("^XG height overflow".into()))?;
+    let out_size = crate::forge::bitmap_size(out_w, out_h)?;
+    let out_bpr = (out_w as usize).div_ceil(8);
+    let mut out = vec![0u8; out_size];
+
+    for y in 0..stored.height as usize {
+        let src_row = y * stored.bytes_per_row;
+        for x in 0..stored.width as usize {
+            let src_byte = stored.data.get(src_row + (x >> 3)).copied().unwrap_or(0);
+            if (src_byte & (0x80 >> (x & 7))) == 0 {
+                continue;
+            }
+            let dx_start = x * mx as usize;
+            let dy_start = y * my as usize;
+            for dy in 0..my as usize {
+                let dst_row = (dy_start + dy) * out_bpr;
+                for dx in 0..mx as usize {
+                    let tx = dx_start + dx;
+                    out[dst_row + (tx >> 3)] |= 0x80 >> (tx & 7);
+                }
+            }
+        }
+    }
+    Ok((out_w, out_h, out))
+}
+
 /// A builder that converts a sequence of AST commands into renderable instructions.
 ///
 /// It maintains a state machine to track the current label configuration (position,
-/// font, barcodes) and emits a `ZplInstruction` whenever a field separator is encountered.
-pub struct ZplInstructionBuilder {
+/// font, barcodes, downloaded graphics) and emits a `ZplInstruction` whenever a field
+/// separator (`^FS`) is encountered.
+pub struct ZplInstructionBuilder<'a> {
     /// The stream of commands parsed from ZPL.
-    commands: Vec<cmd::Command>,
+    commands: &'a [cmd::Command],
     /// The current state of the builder.
     state: state::ZplInstructionState,
+    /// Downloaded graphics store (`~DG` / `^DG`), keyed by uppercase graphic name.
+    graphic_store: HashMap<String, StoredGraphic>,
 }
 
-impl ZplInstructionBuilder {
+impl<'a> ZplInstructionBuilder<'a> {
     /// Creates a new builder with the given list of commands.
-    pub fn new(commands: Vec<cmd::Command>) -> Self {
+    pub fn new(commands: &'a [cmd::Command]) -> Self {
         Self {
             commands,
             state: state::ZplInstructionState::default(),
+            graphic_store: HashMap::new(),
         }
     }
 
     /// Processes the commands and returns a vector of instructions.
-    ///
-    /// # Errors
-    /// Returns an error if the command stream contains invalid state transitions
-    /// or if data conversion fails.
-    pub fn build(mut self) -> ZplResult<Vec<common::ZplInstruction>> {
+    #[cfg(test)]
+    pub fn build(self) -> ZplResult<Vec<common::ZplInstruction>> {
+        let (instructions, _meta) = self.build_with_metadata()?;
+        Ok(instructions)
+    }
+
+    /// Processes the commands and returns both instructions and label metadata.
+    pub(crate) fn build_with_metadata(
+        mut self,
+    ) -> ZplResult<(Vec<common::ZplInstruction>, LabelMetadata)> {
         let mut instructions = Vec::new();
+        let mut meta = LabelMetadata::default();
         let mut seen_start_format = false;
+        let mut field_font_overridden = false;
 
         for command in self.commands {
+            let was_comment = self.state.just_saw_comment;
+            if !matches!(command, cmd::Command::Comment { .. }) {
+                self.state.just_saw_comment = false;
+            }
+
             match command {
                 cmd::Command::StartFormat => {
                     if seen_start_format {
                         instructions.push(common::ZplInstruction::PageBreak);
+                        meta.typeset_flags.push(false);
                     }
                     seen_start_format = true;
+                    self.state.reset_label_state();
+                    field_font_overridden = false;
                 }
 
-                cmd::Command::FieldOrigin { x, y } => {
-                    if let Some(x) = x {
-                        self.state.position.x = x;
+                cmd::Command::EndFormat => {
+                    self.state.reset_label_state();
+                    field_font_overridden = false;
+                }
+
+                cmd::Command::Comment { .. } => {
+                    self.state.just_saw_comment = true;
+                }
+
+                cmd::Command::LabelHome { x, y } => {
+                    if let Some(x) = *x {
+                        self.state.label_home.x = x;
                     }
-                    if let Some(y) = y {
-                        self.state.position.y = y;
+                    if let Some(y) = *y {
+                        self.state.label_home.y = y;
                     }
+                }
+
+                cmd::Command::PrintWidth { width } => {
+                    if let Some(w) = *width {
+                        meta.print_width = Some(w);
+                    }
+                }
+
+                cmd::Command::LabelLength { length } => {
+                    if let Some(l) = *length {
+                        meta.label_length = Some(l);
+                    }
+                }
+
+                cmd::Command::LabelReverse { reverse } => {
+                    self.state.label_reverse = reverse.map(bool::from).unwrap_or(false);
+                }
+
+                cmd::Command::FieldOrientation {
+                    orientation,
+                    justification,
+                } => {
+                    if let Some(o) = *orientation {
+                        self.state.default_orientation = o;
+                    }
+                    if let Some(z) = *justification {
+                        self.state.default_justification = Some(z);
+                    }
+                }
+
+                cmd::Command::FieldOrigin {
+                    x,
+                    y,
+                    justification: _,
+                } => {
+                    self.state.position.x = x.unwrap_or(0);
+                    self.state.position.y = y.unwrap_or(0);
                     self.state.is_typeset = false;
                 }
 
-                cmd::Command::FieldTypeset { x, y } => {
-                    if let Some(x) = x {
+                cmd::Command::FieldTypeset {
+                    x,
+                    y,
+                    justification: _,
+                } => {
+                    if let Some(x) = *x {
                         self.state.typeset.x = x;
                     }
-                    if let Some(y) = y {
+                    if let Some(y) = *y {
                         self.state.typeset.y = y;
                     }
                     self.state.is_typeset = true;
                 }
 
                 cmd::Command::FieldReverse => {
-                    self.state.reverse = !self.state.reverse;
+                    // ZPL `^FR` is idempotent (enables reverse print for this field).
+                    self.state.reverse = true;
                 }
 
                 cmd::Command::FieldHexEscape { indicator } => {
-                    self.state.hex_escape = indicator;
+                    self.state.hex_escape = *indicator;
                 }
 
-                cmd::Command::ChangeIntFont { charset: Some(c) } => {
-                    self.state.charset = c;
+                cmd::Command::ChangeIntFont {
+                    charset: Some(c), ..
+                } => {
+                    self.state.charset = *c;
                 }
-                cmd::Command::ChangeIntFont { charset: None } => {}
+                cmd::Command::ChangeIntFont { charset: None, .. } => {}
 
                 cmd::Command::FontSpec {
                     font_name,
                     height,
                     width,
                 } => {
-                    self.state.font.font_name = font_name;
-                    if let Some(h) = height {
-                        self.state.font.height = Some(h);
+                    if let Some(name) = *font_name {
+                        self.state.default_font.font_name = name;
                     }
-                    if let Some(w) = width {
-                        self.state.font.width = Some(w);
+                    if let Some(h) = *height {
+                        self.state.default_font.height = Some(h);
+                        self.state.default_font.width = *width;
+                    } else if let Some(w) = *width {
+                        self.state.default_font.width = Some(w);
+                    }
+                    if !field_font_overridden {
+                        let color = self.state.font.color.take();
+                        self.state.font = self.state.default_font.clone();
+                        self.state.font.color = color;
                     }
                 }
 
@@ -141,23 +336,49 @@ impl ZplInstructionBuilder {
                     height,
                     width,
                 } => {
-                    self.state.font.font_name = font_name;
-                    if let Some(o) = orientation {
+                    self.state.font.font_name = *font_name;
+                    if let Some(o) = *orientation {
                         self.state.font.orientation = Some(o);
                     }
-                    if let Some(h) = height {
+                    if let Some(h) = *height {
                         self.state.font.height = Some(h);
-                    }
-                    if let Some(w) = width {
+                        // Clear stale width when `^A` specifies only height.
+                        self.state.font.width = *width;
+                    } else if let Some(w) = *width {
                         self.state.font.width = Some(w);
                     }
+                    field_font_overridden = true;
                 }
 
-                cmd::Command::FieldData { data } => {
+                cmd::Command::FontByName {
+                    orientation,
+                    height,
+                    width,
+                    name,
+                } => {
+                    if let Some(n) = name
+                        && let Some(ch) = n.chars().next()
+                        && n.len() == 1
+                    {
+                        self.state.font.font_name = ch.to_ascii_uppercase();
+                    }
+                    if let Some(o) = *orientation {
+                        self.state.font.orientation = Some(o);
+                    }
+                    if let Some(h) = *height {
+                        self.state.font.height = Some(h);
+                        self.state.font.width = *width;
+                    } else if let Some(w) = *width {
+                        self.state.font.width = Some(w);
+                    }
+                    field_font_overridden = true;
+                }
+
+                cmd::Command::FieldData { data } | cmd::Command::FieldVariableData { data } => {
                     let unescaped = if let Some(indicator) = self.state.hex_escape {
-                        unescape_hex(&data, indicator, self.state.charset)?
+                        unescape_hex_template(data, indicator, self.state.charset)?
                     } else {
-                        data
+                        data.clone()
                     };
                     self.state.value = Some(unescaped);
                 }
@@ -172,7 +393,7 @@ impl ZplInstructionBuilder {
                     self.state.field_block = Some(common::TextBlock {
                         width: width.unwrap_or(0),
                         max_lines: max_lines.unwrap_or(1),
-                        line_spacing: line_spacing.unwrap_or(0) as i32,
+                        line_spacing: line_spacing.unwrap_or(0),
                         justification: justification.map(char::from).unwrap_or('L'),
                         indent: indent.unwrap_or(0),
                     });
@@ -185,10 +406,11 @@ impl ZplInstructionBuilder {
                     line_color,
                     corner_rounding,
                 } => {
-                    self.state.metrics.width = width;
-                    self.state.metrics.height = height;
-                    self.state.metrics.thickness = border_thickness.unwrap_or(1);
-                    self.state.attributes.line_color = line_color;
+                    let thickness = border_thickness.unwrap_or(1).max(1);
+                    self.state.metrics.width = width.unwrap_or(thickness);
+                    self.state.metrics.height = height.unwrap_or(thickness);
+                    self.state.metrics.thickness = thickness;
+                    self.state.attributes.line_color = *line_color;
                     self.state.params.rounding = corner_rounding.unwrap_or(0);
                     self.state.instruction_type = Some(state::ZplInstructionType::GraphicBox);
                 }
@@ -198,9 +420,9 @@ impl ZplInstructionBuilder {
                     border_thickness,
                     line_color,
                 } => {
-                    self.state.metrics.width = diameter.unwrap_or(0);
-                    self.state.metrics.thickness = border_thickness.unwrap_or(1);
-                    self.state.attributes.line_color = line_color;
+                    self.state.metrics.width = diameter.unwrap_or(3).max(3);
+                    self.state.metrics.thickness = border_thickness.unwrap_or(1).max(1);
+                    self.state.attributes.line_color = *line_color;
                     self.state.instruction_type = Some(state::ZplInstructionType::GraphicCircle);
                 }
 
@@ -210,19 +432,79 @@ impl ZplInstructionBuilder {
                     border_thickness,
                     line_color,
                 } => {
-                    self.state.metrics.width = width.unwrap_or(0);
-                    self.state.metrics.height = height.unwrap_or(0);
-                    self.state.metrics.thickness = border_thickness.unwrap_or(1);
-                    self.state.attributes.line_color = line_color;
+                    self.state.metrics.width = width.unwrap_or(3).max(3);
+                    self.state.metrics.height = height.unwrap_or(3).max(3);
+                    self.state.metrics.thickness = border_thickness.unwrap_or(1).max(1);
+                    self.state.attributes.line_color = *line_color;
                     self.state.instruction_type = Some(state::ZplInstructionType::GraphicEllipse);
                 }
 
                 cmd::Command::GraphicTextColor { color } => {
-                    self.state.font.color = Some(color);
+                    self.state.font.color = Some(color.clone());
                 }
 
                 cmd::Command::GraphicLineColor { color } => {
-                    self.state.attributes.custom_line_color = Some(color);
+                    self.state.attributes.custom_line_color = Some(color.clone());
+                }
+
+                cmd::Command::DownloadGraphic {
+                    name,
+                    total_bytes,
+                    bytes_per_row,
+                    data,
+                } => {
+                    if *bytes_per_row == 0 {
+                        return Err(ZplError::ImageError(
+                            "~DG bytes per row must be positive".into(),
+                        ));
+                    }
+                    if *total_bytes == 0 || *total_bytes % *bytes_per_row != 0 {
+                        return Err(ZplError::ImageError(
+                            "~DG byte count must be positive and a multiple of bytes per row"
+                                .into(),
+                        ));
+                    }
+                    let width = bytes_per_row.checked_mul(8).ok_or_else(|| {
+                        ZplError::SecurityLimitExceeded("~DG width overflow".into())
+                    })?;
+                    let height = total_bytes / bytes_per_row;
+                    let size = crate::forge::bitmap_size(width, height)?;
+                    let mut bytes = tools::decode_graphic(None, data, *bytes_per_row as usize)?;
+                    if bytes.len() > size {
+                        return Err(ZplError::ImageError(
+                            "~DG data exceeds its declared byte count".into(),
+                        ));
+                    }
+                    bytes.try_reserve(size - bytes.len()).map_err(|error| {
+                        ZplError::SecurityLimitExceeded(format!(
+                            "Cannot allocate ~DG bitmap: {error}"
+                        ))
+                    })?;
+                    bytes.resize(size, 0);
+                    self.graphic_store.insert(
+                        name.to_ascii_uppercase(),
+                        StoredGraphic {
+                            width,
+                            height,
+                            bytes_per_row: *bytes_per_row as usize,
+                            data: bytes,
+                        },
+                    );
+                }
+
+                cmd::Command::RecallGraphic { name, mx, my } => {
+                    let key = name.to_ascii_uppercase();
+                    let stored = self.graphic_store.get(&key).ok_or_else(|| {
+                        ZplError::InstructionError(format!(
+                            "Unknown graphic referenced by ^XG: {name}"
+                        ))
+                    })?;
+                    let (width, height, bytes) =
+                        magnify_bitmap(stored, mx.unwrap_or(1), my.unwrap_or(1))?;
+                    self.state.metrics.width = width;
+                    self.state.metrics.height = height;
+                    self.state.graphic_data = Some(bytes);
+                    self.state.instruction_type = Some(state::ZplInstructionType::GraphicField);
                 }
 
                 cmd::Command::GraphicField {
@@ -233,7 +515,7 @@ impl ZplInstructionBuilder {
                     data,
                 } => {
                     let compression = compression_type.unwrap_or('A');
-                    if compression != 'A' {
+                    if !matches!(compression, 'A' | 'B' | 'C') {
                         return Err(ZplError::InstructionError(format!(
                             "Unsupported ^GF compression type: {compression}"
                         )));
@@ -257,7 +539,7 @@ impl ZplInstructionBuilder {
                     })?;
                     let height = total / bpr;
                     let size = crate::forge::bitmap_size(width, height)?;
-                    let mut bytes = tools::zpl_decode(&data, bpr as usize)?;
+                    let mut bytes = tools::decode_graphic(Some(compression), data, bpr as usize)?;
                     if bytes.len() > size {
                         return Err(ZplError::ImageError(
                             "^GF data exceeds its declared byte count".into(),
@@ -281,13 +563,13 @@ impl ZplInstructionBuilder {
                     ratio,
                     height,
                 } => {
-                    if let Some(w) = module_width {
+                    if let Some(w) = *module_width {
                         self.state.barcode_metrics.thickness = w;
                     }
-                    if let Some(h) = height {
+                    if let Some(h) = *height {
                         self.state.barcode_metrics.height = h;
                     }
-                    if let Some(r) = ratio {
+                    if let Some(r) = *ratio {
                         self.state.params.ratio = Some(r as f64);
                     }
                 }
@@ -300,18 +582,17 @@ impl ZplInstructionBuilder {
                     check_digit,
                     mode,
                 } => {
-                    self.state.attributes.orientation = orientation;
-                    // Use command height OR default barcode height OR 10
+                    self.state.attributes.orientation = *orientation;
                     self.state.metrics.height =
                         height.unwrap_or(if self.state.barcode_metrics.height > 0 {
                             self.state.barcode_metrics.height
                         } else {
                             10
                         });
-                    self.state.attributes.interpretation_line = interpretation_line;
-                    self.state.attributes.interpretation_above = interpretation_line_above;
-                    self.state.attributes.check_digit = check_digit;
-                    self.state.attributes.mode = mode;
+                    self.state.attributes.interpretation_line = *interpretation_line;
+                    self.state.attributes.interpretation_above = *interpretation_line_above;
+                    self.state.attributes.check_digit = *check_digit;
+                    self.state.attributes.mode = *mode;
                     self.state.instruction_type = Some(state::ZplInstructionType::Code128);
                 }
 
@@ -322,16 +603,16 @@ impl ZplInstructionBuilder {
                     interpretation_line,
                     interpretation_line_above,
                 } => {
-                    self.state.attributes.orientation = orientation;
-                    self.state.attributes.check_digit = check_digit;
+                    self.state.attributes.orientation = *orientation;
+                    self.state.attributes.check_digit = *check_digit;
                     self.state.metrics.height =
                         height.unwrap_or(if self.state.barcode_metrics.height > 0 {
                             self.state.barcode_metrics.height
                         } else {
                             10
                         });
-                    self.state.attributes.interpretation_line = interpretation_line;
-                    self.state.attributes.interpretation_above = interpretation_line_above;
+                    self.state.attributes.interpretation_line = *interpretation_line;
+                    self.state.attributes.interpretation_above = *interpretation_line_above;
                     self.state.instruction_type = Some(state::ZplInstructionType::Code39);
                 }
 
@@ -343,17 +624,17 @@ impl ZplInstructionBuilder {
                     interpretation_line_above,
                     check_digit,
                 } => {
-                    self.state.attributes.orientation = orientation;
-                    self.state.attributes.check_digit = check_digit;
+                    self.state.attributes.orientation = *orientation;
+                    self.state.attributes.check_digit = *check_digit;
                     self.state.metrics.height =
                         height.unwrap_or(if self.state.barcode_metrics.height > 0 {
                             self.state.barcode_metrics.height
                         } else {
                             10
                         });
-                    self.state.attributes.interpretation_line = interpretation_line;
-                    self.state.attributes.interpretation_above = interpretation_line_above;
-                    self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(kind));
+                    self.state.attributes.interpretation_line = *interpretation_line;
+                    self.state.attributes.interpretation_above = *interpretation_line_above;
+                    self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(*kind));
                 }
 
                 cmd::Command::GraphicDiagonal {
@@ -363,11 +644,11 @@ impl ZplInstructionBuilder {
                     line_color,
                     diagonal_orientation,
                 } => {
-                    self.state.metrics.width = width.unwrap_or(0);
-                    self.state.metrics.height = height.unwrap_or(0);
-                    self.state.metrics.thickness = thickness.unwrap_or(1);
-                    self.state.attributes.line_color = line_color;
-                    self.state.attributes.mode = diagonal_orientation;
+                    self.state.metrics.width = width.unwrap_or(3).max(3);
+                    self.state.metrics.height = height.unwrap_or(3).max(3);
+                    self.state.metrics.thickness = thickness.unwrap_or(1).max(1);
+                    self.state.attributes.line_color = *line_color;
+                    self.state.attributes.mode = *diagonal_orientation;
                     self.state.instruction_type = Some(state::ZplInstructionType::GraphicDiagonal);
                 }
 
@@ -377,15 +658,12 @@ impl ZplInstructionBuilder {
                     quality: _,
                     columns: _,
                     rows: _,
+                    format_id: _,
+                    escape_char: _,
+                    aspect_ratio: _,
                 } => {
-                    self.state.attributes.orientation = orientation;
-                    // ^BX height = module size; fall back to ^BY module width.
-                    self.state.metrics.thickness =
-                        height.unwrap_or(if self.state.barcode_metrics.thickness > 0 {
-                            self.state.barcode_metrics.thickness
-                        } else {
-                            2
-                        });
+                    self.state.attributes.orientation = *orientation;
+                    self.state.metrics.thickness = height.unwrap_or(2);
                     self.state.instruction_type = Some(state::ZplInstructionType::DataMatrix);
                 }
 
@@ -397,7 +675,7 @@ impl ZplInstructionBuilder {
                     rows: _,
                     truncate: _,
                 } => {
-                    self.state.attributes.orientation = orientation;
+                    self.state.attributes.orientation = *orientation;
                     self.state.metrics.height =
                         height.unwrap_or(if self.state.barcode_metrics.height > 0 {
                             self.state.barcode_metrics.height
@@ -415,15 +693,10 @@ impl ZplInstructionBuilder {
                     error_correction,
                     mask,
                 } => {
-                    self.state.attributes.orientation = orientation;
+                    self.state.attributes.orientation = *orientation;
                     self.state.params.model = model.unwrap_or(2);
-                    self.state.metrics.thickness =
-                        magnification.unwrap_or(if self.state.barcode_metrics.thickness > 0 {
-                            self.state.barcode_metrics.thickness
-                        } else {
-                            2
-                        });
-                    self.state.attributes.error_correction = error_correction;
+                    self.state.metrics.thickness = magnification.unwrap_or(2);
+                    self.state.attributes.error_correction = *error_correction;
                     self.state.params.mask = mask.unwrap_or(7);
                     self.state.instruction_type = Some(state::ZplInstructionType::QRCode);
                 }
@@ -433,7 +706,7 @@ impl ZplInstructionBuilder {
                     height,
                     mode,
                 } => {
-                    self.state.attributes.orientation = orientation;
+                    self.state.attributes.orientation = *orientation;
                     self.state.metrics.height = height.unwrap_or(10);
                     self.state.params.model = mode.unwrap_or(0);
                     self.state.instruction_type = Some(state::ZplInstructionType::MicroPdf417);
@@ -448,7 +721,7 @@ impl ZplInstructionBuilder {
                     symbols_count: _,
                     id_field: _,
                 } => {
-                    self.state.attributes.orientation = orientation;
+                    self.state.attributes.orientation = *orientation;
                     self.state.metrics.thickness = magnification.unwrap_or(2);
                     self.state.instruction_type = Some(state::ZplInstructionType::AztecCode);
                 }
@@ -461,7 +734,7 @@ impl ZplInstructionBuilder {
                     height,
                     segment_width: _,
                 } => {
-                    self.state.attributes.orientation = orientation;
+                    self.state.attributes.orientation = *orientation;
                     self.state.metrics.height = height.unwrap_or(25);
                     self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(
                         common::Barcode1DKind::GS1DataBar,
@@ -473,30 +746,42 @@ impl ZplInstructionBuilder {
                     height,
                     data,
                 } => {
-                    self.state.metrics.width = width;
-                    self.state.metrics.height = height;
-                    self.state.value = Some(data);
+                    self.state.metrics.width = *width;
+                    self.state.metrics.height = *height;
+                    self.state.value = Some(data.clone());
                     self.state.instruction_type = Some(state::ZplInstructionType::CustomImage);
                 }
 
                 cmd::Command::IfCondition { variable, value } => {
-                    self.state.condition = Some((variable, value));
+                    self.state.condition = Some((variable.clone(), value.clone()));
                 }
 
                 // Apply the instruction with the current state
                 cmd::Command::FieldSeparator => {
-                    let (x, y) = if self.state.is_typeset {
-                        let font_h = self.state.font.height.unwrap_or(30);
-                        (
-                            self.state.typeset.x,
-                            self.state.typeset.y.saturating_sub(font_h),
-                        )
+                    // If `^FX comment^FS` appears mid-field before data/graphic, do not
+                    // prematurely flush or reset active field positioning/font state.
+                    if was_comment
+                        && self.state.instruction_type.is_none()
+                        && self.state.value.is_none()
+                    {
+                        continue;
+                    }
+
+                    let is_typeset = self.state.is_typeset;
+                    let (raw_x, raw_y) = if is_typeset {
+                        (self.state.typeset.x, self.state.typeset.y)
                     } else {
                         (self.state.position.x, self.state.position.y)
                     };
+                    let x = raw_x.saturating_add(self.state.label_home.x);
+                    let y = raw_y.saturating_add(self.state.label_home.y);
+
                     let data = self.state.value.take().unwrap_or_default();
-                    let reverse_print = self.state.reverse;
+                    let reverse_print = self.state.reverse ^ self.state.label_reverse;
                     let condition = self.state.condition.take();
+                    let default_orient = self.state.default_orientation;
+
+                    let before_len = instructions.len();
 
                     if let Some(instr_type) = &self.state.instruction_type {
                         match instr_type {
@@ -518,11 +803,6 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::GraphicCircle {
                                     x,
                                     y,
-                                    // `^GC`'s first parameter is a *diameter*,
-                                    // and the symbol's bounding box starts at
-                                    // the field origin. Passing it straight
-                                    // through as a radius drew every circle at
-                                    // twice its requested size.
                                     radius: self.state.metrics.width / 2,
                                     thickness: self.state.metrics.thickness,
                                     color: self.state.attributes.line_color.unwrap_or('B'),
@@ -571,7 +851,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::Code128 {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     height: self.state.metrics.height,
                                     module_width: if self.state.barcode_metrics.thickness > 0 {
                                         self.state.barcode_metrics.thickness
@@ -599,7 +883,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::Code39 {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     check_digit: self.state.attributes.check_digit.unwrap_or('N'),
                                     height: self.state.metrics.height,
                                     module_width: if self.state.barcode_metrics.thickness > 0 {
@@ -629,7 +917,11 @@ impl ZplInstructionBuilder {
                                     kind: *kind,
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     height: self.state.metrics.height,
                                     module_width: if self.state.barcode_metrics.thickness > 0 {
                                         self.state.barcode_metrics.thickness
@@ -672,7 +964,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::DataMatrix {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     module_size: self.state.metrics.thickness,
                                     data,
                                     reverse_print,
@@ -683,7 +979,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::Pdf417 {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     row_height: self.state.metrics.height,
                                     module_width: if self.state.barcode_metrics.thickness > 0 {
                                         self.state.barcode_metrics.thickness
@@ -700,7 +1000,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::QRCode {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     model: self.state.params.model,
                                     magnification: self.state.metrics.thickness,
                                     error_correction: self
@@ -718,7 +1022,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::MicroPdf417 {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     height: self.state.metrics.height,
                                     mode: self.state.params.model,
                                     data,
@@ -730,7 +1038,11 @@ impl ZplInstructionBuilder {
                                 instructions.push(common::ZplInstruction::AztecCode {
                                     x,
                                     y,
-                                    orientation: self.state.attributes.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     magnification: self.state.metrics.thickness,
                                     data,
                                     reverse_print,
@@ -744,7 +1056,11 @@ impl ZplInstructionBuilder {
                                     font: self.state.font.font_name,
                                     height: self.state.font.height,
                                     width: self.state.font.width,
-                                    orientation: self.state.font.orientation.unwrap_or('N'),
+                                    orientation: self
+                                        .state
+                                        .font
+                                        .orientation
+                                        .unwrap_or(default_orient),
                                     text: data,
                                     reverse_print,
                                     color: self.state.font.color.clone(),
@@ -760,8 +1076,8 @@ impl ZplInstructionBuilder {
                             font: self.state.font.font_name,
                             height: self.state.font.height,
                             width: self.state.font.width,
-                            orientation: self.state.font.orientation.unwrap_or('N'),
-                            text: data.clone(),
+                            orientation: self.state.font.orientation.unwrap_or(default_orient),
+                            text: data,
                             reverse_print,
                             color: self.state.font.color.clone(),
                             block: self.state.field_block.take(),
@@ -769,16 +1085,20 @@ impl ZplInstructionBuilder {
                         });
                     }
 
-                    self.state.instruction_type = None;
-                    self.state.reverse = false;
-                    self.state.field_block = None;
-                    self.state.hex_escape = None;
+                    if instructions.len() > before_len {
+                        meta.typeset_flags.push(is_typeset);
+                    }
+
+                    self.state.reset_field_state();
+                    field_font_overridden = false;
                 }
 
-                _ => {}
+                cmd::Command::PrintQuantity { .. }
+                | cmd::Command::Serialization { .. }
+                | cmd::Command::UnsupportedCommand { .. } => {}
             }
         }
 
-        Ok(instructions)
+        Ok((instructions, meta))
     }
 }

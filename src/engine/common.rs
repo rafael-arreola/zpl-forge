@@ -230,7 +230,7 @@ pub struct TextBlock {
     pub max_lines: u32,
     /// Extra space added between lines, in dots.
     pub line_spacing: i32,
-    /// Justification: 'L', 'C', 'R' or 'J' (J renders as L).
+    /// Justification: 'L', 'C', 'R', or 'J' (full justification).
     pub justification: char,
     /// Hanging indent applied from the second line onwards, in dots.
     pub indent: u32,

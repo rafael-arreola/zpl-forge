@@ -65,6 +65,7 @@ pub mod tools;
 
 pub use engine::*;
 pub use error::{ZplError, ZplResult};
+pub use forge::zpl::{MonochromeMode, ZplExportOptions};
 
 #[cfg(feature = "tracing")]
 pub(crate) const TARGET: &str = "zpl-forge";
@@ -109,4 +110,36 @@ pub fn render_png(zpl: &str) -> ZplResult<Vec<u8>> {
         Resolution::Dpi203,
     )?;
     engine.to_png()
+}
+
+/// Converts a `zpl-forge` template string (including `{{variables}}` and custom
+/// extensions `^IFC`, `^GIC`, `^GLC`, `^GTC`) into official ZPL II text using default options.
+///
+/// Unlike [`render_pdf`] and [`render_png`], this does not require label dimensions or DPI.
+///
+/// # Errors
+/// Returns [`ZplError::ParseError`] on malformed syntax, [`ZplError::EmptyInput`] if the input
+/// contains no commands, or an image/color error if a custom extension is invalid.
+pub fn to_official_zpl(
+    zpl: &str,
+    variables: &std::collections::HashMap<String, String>,
+) -> ZplResult<String> {
+    to_official_zpl_with_options(zpl, variables, &ZplExportOptions::default())
+}
+
+/// Converts a `zpl-forge` template string into official ZPL II text using custom [`ZplExportOptions`].
+///
+/// # Errors
+/// Returns [`ZplError::ParseError`] on malformed syntax, [`ZplError::EmptyInput`] if the input
+/// contains no commands, or an image/color error if a custom extension is invalid.
+pub fn to_official_zpl_with_options(
+    zpl: &str,
+    variables: &std::collections::HashMap<String, String>,
+    options: &ZplExportOptions,
+) -> ZplResult<String> {
+    let commands = ast::parse_zpl(zpl)?;
+    if commands.is_empty() {
+        return Err(ZplError::EmptyInput);
+    }
+    forge::zpl::transpile_commands(&commands, variables, options)
 }

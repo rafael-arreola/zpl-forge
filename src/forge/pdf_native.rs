@@ -276,6 +276,10 @@ pub struct PdfNativeBackend {
     content: Vec<u8>,
     /// Content streams of pages already finished via [`ZplForgeBackend::new_page`].
     finished_pages: Vec<Vec<u8>>,
+    /// Whether each finished page used `^FR` (reverse print).
+    finished_page_reverse: Vec<bool>,
+    /// Whether the current page used `^FR` (reverse print).
+    uses_reverse_print: bool,
     font_manager: Option<Arc<FontManager>>,
     images: Vec<ImageXObject>,
     image_counter: usize,
@@ -284,11 +288,6 @@ pub struct PdfNativeBackend {
     compression: Compression,
     /// Optional document title for the PDF Info dictionary.
     title: Option<String>,
-    /// Solid rectangles painted on the current page, in dots, with their
-    /// fill colour. Used to compute `^FR` (reverse print) geometrically —
-    /// blend modes are unreliable across viewers and print RIPs.
-    #[allow(clippy::type_complexity)]
-    backdrop_rects: Vec<(f64, f64, f64, f64, (f64, f64, f64))>,
 }
 
 impl Default for PdfNativeBackend {
@@ -311,13 +310,14 @@ impl PdfNativeBackend {
             scale: 0.0,
             content: Vec::with_capacity(4096),
             finished_pages: Vec::new(),
+            finished_page_reverse: Vec::new(),
+            uses_reverse_print: false,
             font_manager: None,
             images: Vec::new(),
             image_counter: 0,
             used_fonts: HashSet::new(),
             compression: Compression::default(),
             title: None,
-            backdrop_rects: Vec::new(),
         }
     }
 
@@ -367,23 +367,26 @@ impl PdfNativeBackend {
         Ok((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
     }
 
-    /// Resolve the *draw* and *clear* colours for a graphic element.
+    /// Resolves shape stroke colour for `^GB`/`^GC`/`^GE`/`^GD`.
     ///
-    /// Follows the same logic as `PngBackend`:
-    /// - custom hex colour → (custom, white)
-    /// - `'B'` → (black, white)
-    /// - `'W'` → (white, black)
-    fn resolve_colors(
+    /// Returns `Ok(None)` for white shapes with `reverse_print` enabled (white
+    /// has no black ink to invert).
+    fn resolve_shape_color(
         color: char,
         custom_color: &Option<String>,
-    ) -> ZplResult<(PdfColor, PdfColor)> {
-        Ok(if custom_color.is_some() {
-            (Self::parse_hex_color_f64(custom_color)?, (1.0, 1.0, 1.0))
-        } else if color == 'B' {
-            ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
-        } else {
-            ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
-        })
+        reverse_print: bool,
+    ) -> ZplResult<Option<PdfColor>> {
+        if custom_color.is_some() {
+            return Ok(Some(Self::parse_hex_color_f64(custom_color)?));
+        }
+        if color == 'W' {
+            return if reverse_print {
+                Ok(None)
+            } else {
+                Ok(Some((1.0, 1.0, 1.0)))
+            };
+        }
+        Ok(Some((0.0, 0.0, 0.0)))
     }
 
     // ── low-level PDF operation emitters ────────────────────────────
@@ -476,60 +479,20 @@ impl PdfNativeBackend {
         self.emit_op("Q");
     }
 
-    // ── reverse-print (geometric) ──────────────────────────────────
+    // ── reverse-print (/BM /Difference) ───────────────────────────
     //
-    // ZPL `^FR` inverts the element against whatever lies beneath it. Instead
-    // of relying on the `Difference` blend mode (poorly supported by Quartz/
-    // Preview and ignored by many print RIPs), the backend tracks the solid
-    // rectangles already painted and repaints their inverse inside a clip
-    // shaped like the reversed element.
+    // ZPL `^FR` inverts the element against whatever lies beneath it (boxes,
+    // circles, ellipses, diagonals, bitmaps, barcodes, text). Painting solid
+    // white with PDF `/BM /Difference` inside an isolated transparency page
+    // group with an opaque white base computes `|backdrop - 1.0| = 1.0 - backdrop`,
+    // which is exact color inversion over black, white, and RGB.
 
-    /// Records a solid filled rectangle (in dots) as part of the backdrop.
-    fn track_backdrop_rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: (f64, f64, f64)) {
-        if w > 0.0 && h > 0.0 {
-            self.backdrop_rects.push((x, y, w, h, color));
-        }
-    }
-
-    /// Topmost backdrop colour at a point (in dots); white when unpainted.
-    fn backdrop_color_at(&self, px: f64, py: f64) -> (f64, f64, f64) {
-        let mut color = (1.0, 1.0, 1.0);
-        for (rx, ry, rw, rh, c) in &self.backdrop_rects {
-            if px >= *rx && px < rx + rw && py >= *ry && py < ry + rh {
-                color = *c;
-            }
-        }
-        color
-    }
-
-    /// Paints the inverse of the backdrop across the element bounding box
-    /// `(ex, ey, ew, eh)` in dots. The caller must have already established a
-    /// clipping path shaped like the reversed element.
-    fn fill_inverse_backdrop(&mut self, ex: f64, ey: f64, ew: f64, eh: f64) {
-        // Unpainted page is white → its inverse is black.
-        self.set_fill_color(0.0, 0.0, 0.0);
-        let px = self.x_pt(ex);
-        let py = self.y_pt_bottom(ey, eh);
-        let (pw, ph) = (self.d2pt(ew), self.d2pt(eh));
-        self.emit_nums(&[px, py, pw, ph], "re");
-        self.emit_op("f");
-
-        // Repaint intersections with tracked rects using their inverse, in
-        // z-order so later fills win exactly like the original painting did.
-        let rects = self.backdrop_rects.clone();
-        for (rx, ry, rw, rh, (cr, cg, cb)) in rects {
-            let ix0 = rx.max(ex);
-            let iy0 = ry.max(ey);
-            let ix1 = (rx + rw).min(ex + ew);
-            let iy1 = (ry + rh).min(ey + eh);
-            if ix1 > ix0 && iy1 > iy0 {
-                self.set_fill_color(1.0 - cr, 1.0 - cg, 1.0 - cb);
-                let px = self.x_pt(ix0);
-                let py = self.y_pt_bottom(iy0, iy1 - iy0);
-                self.emit_nums(&[px, py, self.d2pt(ix1 - ix0), self.d2pt(iy1 - iy0)], "re");
-                self.emit_op("f");
-            }
-        }
+    /// Activates `/BM /Difference` blend mode with white paint for the current
+    /// `q ... Q` graphics state.
+    fn begin_reverse_print(&mut self) {
+        self.uses_reverse_print = true;
+        self.emit_name_op("GS_Diff", "gs");
+        self.set_fill_color(1.0, 1.0, 1.0);
     }
 
     // ── path construction ──────────────────────────────────────────
@@ -664,12 +627,7 @@ impl PdfNativeBackend {
 
         self.save_state();
         if reverse_print {
-            // Stencil masks can't be clipped per-pixel without SMasks, so
-            // approximate: paint with the inverse of the backdrop colour at
-            // the bitmap centre.
-            let (br, bg, bb) =
-                self.backdrop_color_at(x_dots + img_w as f64 / 2.0, y_dots + img_h as f64 / 2.0);
-            self.set_fill_color(1.0 - br, 1.0 - bg, 1.0 - bb);
+            self.begin_reverse_print();
         } else {
             self.set_fill_color(0.0, 0.0, 0.0);
         }
@@ -896,7 +854,9 @@ impl PdfNativeBackend {
 
         // ── emit bar rectangles ────────────────────────────────────
         self.save_state();
-        if !reverse_print {
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
             self.set_fill_color(0.0, 0.0, 0.0);
         }
 
@@ -925,14 +885,7 @@ impl PdfNativeBackend {
             }
             cursor = next;
         }
-        if reverse_print {
-            // Use the bars as a clip and invert the backdrop inside them.
-            self.emit_op("W");
-            self.emit_op("n");
-            self.fill_inverse_backdrop(x as f64, y as f64, full_w as f64, full_h as f64);
-        } else {
-            self.emit_op("f");
-        }
+        self.emit_op("f");
         self.restore_state();
 
         // ── interpretation line ────────────────────────────────────
@@ -945,6 +898,7 @@ impl PdfNativeBackend {
                 module_width,
                 data,
                 interpretation_line_above,
+                reverse_print,
             )?;
         }
 
@@ -1000,7 +954,9 @@ impl PdfNativeBackend {
         let bars = symbology::postnet_bars(data);
 
         self.save_state();
-        if !reverse_print {
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
             self.set_fill_color(0.0, 0.0, 0.0);
         }
         for (i, bar) in bars.iter().enumerate() {
@@ -1030,13 +986,7 @@ impl PdfNativeBackend {
             let py = self.height_pt - self.d2pt(ry as f64 + rh as f64);
             self.emit_nums(&[px, py, self.d2pt(rw as f64), self.d2pt(rh as f64)], "re");
         }
-        if reverse_print {
-            self.emit_op("W");
-            self.emit_op("n");
-            self.fill_inverse_backdrop(x as f64, y as f64, span_w as f64, span_h as f64);
-        } else {
-            self.emit_op("f");
-        }
+        self.emit_op("f");
         self.restore_state();
 
         if interpretation_line == 'Y' {
@@ -1049,6 +999,7 @@ impl PdfNativeBackend {
                 module_width,
                 &digits,
                 interpretation_line_above,
+                reverse_print,
             )?;
         }
 
@@ -1065,6 +1016,7 @@ impl PdfNativeBackend {
         module_width: u32,
         data: &str,
         interpretation_line_above: char,
+        reverse_print: bool,
     ) -> ZplResult<()> {
         if data.is_empty() {
             return Ok(());
@@ -1107,7 +1059,7 @@ impl PdfNativeBackend {
                 Some(text_w),
                 'N',
                 data,
-                false,
+                reverse_print,
                 None,
             )?;
         }
@@ -1146,7 +1098,9 @@ impl PdfNativeBackend {
         Self::validate_barcode_bounds(x, y, draw_w, draw_h)?;
 
         self.save_state();
-        if !reverse_print {
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
             self.set_fill_color(0.0, 0.0, 0.0);
         }
 
@@ -1178,17 +1132,7 @@ impl PdfNativeBackend {
                 }
             }
         }
-        if reverse_print {
-            self.emit_op("W");
-            self.emit_op("n");
-            let (fw, fh) = match orientation {
-                'R' | 'B' => (full_h, full_w),
-                _ => (full_w, full_h),
-            };
-            self.fill_inverse_backdrop(x as f64, y as f64, fw as f64, fh as f64);
-        } else {
-            self.emit_op("f");
-        }
+        self.emit_op("f");
         self.restore_state();
         Ok(())
     }
@@ -1198,7 +1142,7 @@ impl PdfNativeBackend {
 
 impl ZplForgeBackend for PdfNativeBackend {
     fn setup_page(&mut self, width: f64, height: f64, resolution: f32) {
-        let dpi = if resolution == 0.0 { 203.2 } else { resolution };
+        let dpi = if resolution == 0.0 { 203.0 } else { resolution };
         self.width_dots = width;
         self.height_dots = height;
         self.resolution = dpi;
@@ -1213,7 +1157,8 @@ impl ZplForgeBackend for PdfNativeBackend {
 
     fn new_page(&mut self) -> ZplResult<()> {
         self.finished_pages.push(std::mem::take(&mut self.content));
-        self.backdrop_rects.clear();
+        self.finished_page_reverse
+            .push(std::mem::replace(&mut self.uses_reverse_print, false));
         Ok(())
     }
 
@@ -1234,6 +1179,9 @@ impl ZplForgeBackend for PdfNativeBackend {
         if text.is_empty() {
             return Ok(());
         }
+
+        let text = crate::engine::font::normalize_font_text(font, text);
+        let text = text.as_ref();
 
         // Reject unsupported text before emitting q/BT, keeping the stream valid
         // if the caller handles the error and continues drawing.
@@ -1272,8 +1220,8 @@ impl ZplForgeBackend for PdfNativeBackend {
         let x = x as f64;
         let y = y as f64;
 
-        // Text width anchors 'I'/'B' rotations and sizes the reverse bbox.
-        let tw_dots = if reverse_print || orientation == 'I' || orientation == 'B' {
+        // Text width anchors 'I'/'B' rotations.
+        let tw_dots = if orientation == 'I' || orientation == 'B' {
             self.get_text_width(text, font, height, width) as f64
         } else {
             0.0
@@ -1317,28 +1265,20 @@ impl ZplForgeBackend for PdfNativeBackend {
         };
 
         self.save_state();
-        if !reverse_print {
+        if reverse_print {
+            // White glyph fills under /BM /Difference invert every covered pixel
+            // including ascenders/descenders, matching PNG alpha-blended XOR.
+            self.begin_reverse_print();
+        } else {
             self.set_fill_color(r, g, b);
         }
 
         self.emit_op("BT");
-        if reverse_print {
-            // Text rendering mode 7: glyph outlines become the clipping path.
-            self.emit_nums(&[7.0], "Tr");
-        }
         self.emit_nums(&tm, "Tm");
         let font_resource_name = format!("F_{}", font);
         self.emit_name_op(&format!("{} 1", font_resource_name), "Tf");
         self.emit_tj(&encoded_text);
         self.emit_op("ET");
-
-        if reverse_print {
-            let (bw_dots, bh_dots) = match orientation {
-                'R' | 'B' => (h_dots, tw_dots),
-                _ => (tw_dots, h_dots),
-            };
-            self.fill_inverse_backdrop(x, y, bw_dots, bh_dots);
-        }
         self.restore_state();
 
         Ok(())
@@ -1358,12 +1298,15 @@ impl ZplForgeBackend for PdfNativeBackend {
         rounding: u32,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let w = max(width, 1) as f64;
-        let h = max(height, 1) as f64;
+        let w = max(max(width, thickness), 1) as f64;
+        let h = max(max(height, thickness), 1) as f64;
         let t = thickness as f64;
-        let r_dots = rounding as f64 * 8.0;
+        let r_dots = (rounding.min(8) as f64 / 8.0) * (w.min(h) / 2.0);
 
-        let (draw_color, clear_color) = Self::resolve_colors(color, &custom_color)?;
+        let Some(draw_color) = Self::resolve_shape_color(color, &custom_color, reverse_print)?
+        else {
+            return Ok(());
+        };
 
         let bx = self.x_pt(x as f64);
         let by = self.y_pt_bottom(y as f64, h);
@@ -1373,59 +1316,24 @@ impl ZplForgeBackend for PdfNativeBackend {
 
         let has_inner = t * 2.0 < w && t * 2.0 < h;
 
+        self.save_state();
         if reverse_print {
-            // Clip to the box (solid) or its border ring (even-odd) and
-            // repaint the inverse of the backdrop inside it.
-            self.save_state();
-            self.push_rounded_rect_path(bx, by, bw, bh, br);
-            if has_inner {
-                let tp = self.d2pt(t);
-                let inner_r = self.d2pt((r_dots - t).max(0.0));
-                self.push_rounded_rect_path(
-                    bx + tp,
-                    by + tp,
-                    bw - tp * 2.0,
-                    bh - tp * 2.0,
-                    inner_r,
-                );
-                self.emit_op("W*");
-            } else {
-                self.emit_op("W");
-            }
-            self.emit_op("n");
-            self.fill_inverse_backdrop(x as f64, y as f64, w, h);
-            self.restore_state();
+            self.begin_reverse_print();
         } else {
-            self.save_state();
             let (r, g, b) = draw_color;
             self.set_fill_color(r, g, b);
-            self.push_rounded_rect_path(bx, by, bw, bh, br);
-            self.emit_op("f");
-            self.track_backdrop_rect(x as f64, y as f64, w, h, draw_color);
-
-            if has_inner {
-                let (cr, cg, cb) = clear_color;
-                self.set_fill_color(cr, cg, cb);
-                let tp = self.d2pt(t);
-                let inner_r = self.d2pt((r_dots - t).max(0.0));
-                self.push_rounded_rect_path(
-                    bx + tp,
-                    by + tp,
-                    bw - tp * 2.0,
-                    bh - tp * 2.0,
-                    inner_r,
-                );
-                self.emit_op("f");
-                self.track_backdrop_rect(
-                    x as f64 + t,
-                    y as f64 + t,
-                    w - t * 2.0,
-                    h - t * 2.0,
-                    clear_color,
-                );
-            }
-            self.restore_state();
         }
+        self.push_rounded_rect_path(bx, by, bw, bh, br);
+        if has_inner {
+            let tp = self.d2pt(t);
+            let inner_r = self.d2pt((r_dots - t).max(0.0));
+            self.push_rounded_rect_path(bx + tp, by + tp, bw - tp * 2.0, bh - tp * 2.0, inner_r);
+            // Even-odd fill leaves the interior transparent.
+            self.emit_op("f*");
+        } else {
+            self.emit_op("f");
+        }
+        self.restore_state();
 
         Ok(())
     }
@@ -1438,50 +1346,39 @@ impl ZplForgeBackend for PdfNativeBackend {
         y: u32,
         radius: u32,
         thickness: u32,
-        _color: char,
+        color: char,
         custom_color: Option<String>,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let (draw_color, _) = Self::resolve_colors('B', &custom_color)?;
+        if radius == 0 {
+            return Ok(());
+        }
+        let Some(draw_color) = Self::resolve_shape_color(color, &custom_color, reverse_print)?
+        else {
+            return Ok(());
+        };
 
         let r_pt = self.d2pt(radius as f64);
         // ZPL (x,y) = top-left of bounding box → centre
         let cx_pt = self.x_pt(x as f64) + r_pt;
         let cy_pt = self.height_pt - (y as f64 + radius as f64) * self.scale;
 
+        self.save_state();
         if reverse_print {
-            self.save_state();
-            self.push_ellipse_path(cx_pt, cy_pt, r_pt, r_pt);
-            if radius > thickness {
-                let inner_r = self.d2pt((radius - thickness) as f64);
-                self.push_ellipse_path(cx_pt, cy_pt, inner_r, inner_r);
-                self.emit_op("W*");
-            } else {
-                self.emit_op("W");
-            }
-            self.emit_op("n");
-            self.fill_inverse_backdrop(
-                x as f64,
-                y as f64,
-                radius as f64 * 2.0,
-                radius as f64 * 2.0,
-            );
-            self.restore_state();
+            self.begin_reverse_print();
         } else {
-            self.save_state();
             let (r, g, b) = draw_color;
             self.set_fill_color(r, g, b);
-            self.push_ellipse_path(cx_pt, cy_pt, r_pt, r_pt);
-            self.emit_op("f");
-
-            if radius > thickness {
-                self.set_fill_color(1.0, 1.0, 1.0);
-                let inner_r = self.d2pt((radius - thickness) as f64);
-                self.push_ellipse_path(cx_pt, cy_pt, inner_r, inner_r);
-                self.emit_op("f");
-            }
-            self.restore_state();
         }
+        self.push_ellipse_path(cx_pt, cy_pt, r_pt, r_pt);
+        if radius > thickness {
+            let inner_r = self.d2pt((radius - thickness) as f64);
+            self.push_ellipse_path(cx_pt, cy_pt, inner_r, inner_r);
+            self.emit_op("f*");
+        } else {
+            self.emit_op("f");
+        }
+        self.restore_state();
 
         Ok(())
     }
@@ -1495,11 +1392,17 @@ impl ZplForgeBackend for PdfNativeBackend {
         width: u32,
         height: u32,
         thickness: u32,
-        _color: char,
+        color: char,
         custom_color: Option<String>,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let (draw_color, _) = Self::resolve_colors('B', &custom_color)?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let Some(draw_color) = Self::resolve_shape_color(color, &custom_color, reverse_print)?
+        else {
+            return Ok(());
+        };
 
         let rx_pt = self.d2pt(width as f64 / 2.0);
         let ry_pt = self.d2pt(height as f64 / 2.0);
@@ -1507,37 +1410,25 @@ impl ZplForgeBackend for PdfNativeBackend {
         let cy_pt = self.height_pt - (y as f64 + height as f64 / 2.0) * self.scale;
 
         let t = thickness as f64;
+        let has_inner = (width as f64 / 2.0) > t && (height as f64 / 2.0) > t;
 
+        self.save_state();
         if reverse_print {
-            self.save_state();
-            self.push_ellipse_path(cx_pt, cy_pt, rx_pt, ry_pt);
-            if (width as f64 / 2.0) > t && (height as f64 / 2.0) > t {
-                let irx = self.d2pt(width as f64 / 2.0 - t);
-                let iry = self.d2pt(height as f64 / 2.0 - t);
-                self.push_ellipse_path(cx_pt, cy_pt, irx, iry);
-                self.emit_op("W*");
-            } else {
-                self.emit_op("W");
-            }
-            self.emit_op("n");
-            self.fill_inverse_backdrop(x as f64, y as f64, width as f64, height as f64);
-            self.restore_state();
+            self.begin_reverse_print();
         } else {
-            self.save_state();
             let (r, g, b) = draw_color;
             self.set_fill_color(r, g, b);
-            self.push_ellipse_path(cx_pt, cy_pt, rx_pt, ry_pt);
-            self.emit_op("f");
-
-            if (width as f64 / 2.0) > t && (height as f64 / 2.0) > t {
-                self.set_fill_color(1.0, 1.0, 1.0);
-                let irx = self.d2pt(width as f64 / 2.0 - t);
-                let iry = self.d2pt(height as f64 / 2.0 - t);
-                self.push_ellipse_path(cx_pt, cy_pt, irx, iry);
-                self.emit_op("f");
-            }
-            self.restore_state();
         }
+        self.push_ellipse_path(cx_pt, cy_pt, rx_pt, ry_pt);
+        if has_inner {
+            let irx = self.d2pt(width as f64 / 2.0 - t);
+            let iry = self.d2pt(height as f64 / 2.0 - t);
+            self.push_ellipse_path(cx_pt, cy_pt, irx, iry);
+            self.emit_op("f*");
+        } else {
+            self.emit_op("f");
+        }
+        self.restore_state();
 
         Ok(())
     }
@@ -1553,15 +1444,23 @@ impl ZplForgeBackend for PdfNativeBackend {
         data: &[u8],
         reverse_print: bool,
     ) -> ZplResult<()> {
-        // ZPL ^GF rows are already byte-padded (ceil(width/8) bytes per row),
-        // exactly the layout a 1-bit PDF image expects. Pad or truncate to the
-        // validated bitmap size without cloning excess input data.
+        // Match PngBackend: require exact byte count for the validated bitmap.
         let total_bytes = super::bitmap_size(width, height)?;
-        let mut bits = vec![0x00; total_bytes];
-        let copy_len = data.len().min(total_bytes);
-        bits[..copy_len].copy_from_slice(&data[..copy_len]);
+        if data.len() != total_bytes {
+            return Err(ZplError::ImageError(format!(
+                "Graphic field data length mismatch: expected {total_bytes}, got {}",
+                data.len()
+            )));
+        }
 
-        self.embed_mask_image(x as f64, y as f64, width, height, bits, reverse_print);
+        self.embed_mask_image(
+            x as f64,
+            y as f64,
+            width,
+            height,
+            data.to_vec(),
+            reverse_print,
+        );
         Ok(())
     }
 
@@ -1585,11 +1484,11 @@ impl ZplForgeBackend for PdfNativeBackend {
         let (target_w, target_h) = match (width, height) {
             (0, 0) => (orig_w, orig_h),
             (w, 0) => {
-                let h = (orig_h as f32 * (w as f32 / orig_w as f32)).round() as u32;
+                let h = (orig_h as f64 * (w as f64 / orig_w as f64)).round() as u32;
                 (w, h)
             }
             (0, h) => {
-                let w = (orig_w as f32 * (h as f32 / orig_h as f32)).round() as u32;
+                let w = (orig_w as f64 * (h as f64 / orig_h as f64)).round() as u32;
                 (w, h)
             }
             (w, h) => (w, h),
@@ -1954,7 +1853,10 @@ impl ZplForgeBackend for PdfNativeBackend {
         diagonal_orientation: char,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let (draw_color, _) = Self::resolve_colors(color, &custom_color)?;
+        let Some(draw_color) = Self::resolve_shape_color(color, &custom_color, reverse_print)?
+        else {
+            return Ok(());
+        };
 
         let w = max(width, 1) as f64;
         let h = max(height, 1) as f64;
@@ -1972,7 +1874,9 @@ impl ZplForgeBackend for PdfNativeBackend {
         };
 
         self.save_state();
-        if !reverse_print {
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
             let (r, g, b) = draw_color;
             self.set_fill_color(r, g, b);
         }
@@ -1983,13 +1887,7 @@ impl ZplForgeBackend for PdfNativeBackend {
             self.emit_nums(&[px, py], if i == 0 { "m" } else { "l" });
         }
         self.emit_op("h");
-        if reverse_print {
-            self.emit_op("W");
-            self.emit_op("n");
-            self.fill_inverse_backdrop(x, y, w, h);
-        } else {
-            self.emit_op("f");
-        }
+        self.emit_op("f");
         self.restore_state();
 
         Ok(())
@@ -2024,14 +1922,13 @@ impl ZplForgeBackend for PdfNativeBackend {
         let mut embedded_fonts: HashMap<String, lopdf::ObjectId> = HashMap::new();
         let tounicode_id = doc.add_object(Stream::new(dictionary! {}, build_tounicode_cmap()));
 
-        for font_char in &self.used_fonts {
-            let font_key = font_char.to_string();
+        for &font_char in &self.used_fonts {
             let resource_name = format!("F_{}", font_char);
 
             let actual_name = self
                 .font_manager
                 .as_ref()
-                .and_then(|fm| fm.get_font_name(&font_key).map(|s| s.to_string()))
+                .and_then(|fm| fm.resolve_font_name(font_char).map(|s| s.to_string()))
                 .unwrap_or_else(|| "Iosevka Term Slab".to_string());
 
             if let Some(font_id) = embedded_fonts.get(&actual_name) {
@@ -2042,7 +1939,7 @@ impl ZplForgeBackend for PdfNativeBackend {
             let raw_bytes = self
                 .font_manager
                 .as_ref()
-                .and_then(|fm| fm.get_font_bytes(&font_key))
+                .and_then(|fm| fm.resolve_font_bytes(font_char))
                 .unwrap_or(default_font_bytes);
 
             let (font_subtype, font_file_key, font_name, stream_dict) =
@@ -2165,19 +2062,45 @@ impl ZplForgeBackend for PdfNativeBackend {
         }
 
         // ── resources ──────────────────────────────────────────────
-        let resources_id = doc.add_object(dictionary! {
-            "Font" => lopdf::Object::Dictionary(font_dict),
-            "XObject" => lopdf::Object::Dictionary(xobject_dict),
-        });
-
-        // ── pages (one content stream each, shared resources) ──────
         let mut page_contents = std::mem::take(&mut self.finished_pages);
         page_contents.push(std::mem::take(&mut self.content));
+        let mut page_reverse = std::mem::take(&mut self.finished_page_reverse);
+        page_reverse.push(std::mem::replace(&mut self.uses_reverse_print, false));
+        let any_reverse = page_reverse.iter().any(|&v| v);
 
+        let mut resources = dictionary! {
+            "Font" => lopdf::Object::Dictionary(font_dict),
+            "XObject" => lopdf::Object::Dictionary(xobject_dict),
+        };
+        if any_reverse {
+            let gs_diff_id = doc.add_object(dictionary! {
+                "Type" => "ExtGState",
+                "BM" => "Difference",
+            });
+            let mut ext_gstate = lopdf::Dictionary::new();
+            ext_gstate.set("GS_Diff", gs_diff_id);
+            resources.set("ExtGState", lopdf::Object::Dictionary(ext_gstate));
+        }
+        let resources_id = doc.add_object(resources);
+
+        // ── pages (one content stream each, shared resources) ──────
         let mut kids: Vec<Object> = Vec::with_capacity(page_contents.len());
-        for content_bytes in page_contents {
+        for (mut content_bytes, is_reverse) in page_contents.into_iter().zip(page_reverse) {
+            if is_reverse {
+                // Guarantee an opaque white DeviceRGB backdrop inside the page
+                // transparency group so `/BM /Difference` inverts white to black
+                // consistently across viewers and RIPs.
+                let mut white_bg = Vec::with_capacity(64 + content_bytes.len());
+                white_bg.extend_from_slice(b"q\n1 1 1 rg\n0 0 ");
+                Self::put_num(&mut white_bg, self.width_pt);
+                white_bg.push(b' ');
+                Self::put_num(&mut white_bg, self.height_pt);
+                white_bg.extend_from_slice(b" re\nf\nQ\n");
+                white_bg.extend_from_slice(&content_bytes);
+                content_bytes = white_bg;
+            }
             let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
-            let page_id = doc.add_object(dictionary! {
+            let mut page_dict = dictionary! {
                 "Type" => "Page",
                 "Parent" => pages_id,
                 "MediaBox" => vec![
@@ -2188,7 +2111,18 @@ impl ZplForgeBackend for PdfNativeBackend {
                 ],
                 "Contents" => content_id,
                 "Resources" => resources_id,
-            });
+            };
+            if is_reverse {
+                page_dict.set(
+                    "Group",
+                    dictionary! {
+                        "Type" => "Group",
+                        "S" => "Transparency",
+                        "CS" => "DeviceRGB",
+                    },
+                );
+            }
+            let page_id = doc.add_object(page_dict);
             kids.push(page_id.into());
         }
 
@@ -2227,5 +2161,99 @@ impl ZplForgeBackend for PdfNativeBackend {
             .map_err(|e| ZplError::BackendError(format!("Failed to save PDF: {}", e)))?;
         buf.into_inner()
             .map_err(|e| ZplError::BackendError(format!("Failed to flush: {}", e)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_pdf(w: u32, h: u32) -> PdfNativeBackend {
+        let mut backend = PdfNativeBackend::new().with_compression(Compression::none());
+        backend.setup_page(w as f64, h as f64, 0.0);
+        backend.setup_font_manager(&FontManager::default());
+        backend
+    }
+
+    #[test]
+    fn zero_dpi_defaults_to_203() {
+        let b = new_pdf(203, 203);
+        assert_eq!(b.resolution, 203.0);
+        assert!((b.width_pt - 72.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn graphic_field_rejects_length_mismatch() {
+        let mut b = new_pdf(100, 100);
+        let err = b
+            .draw_graphic_field(0, 0, 8, 2, &[0xFF], false)
+            .unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+    }
+
+    #[test]
+    fn hollow_shapes_use_even_odd_fill_and_white_fr_is_noop() {
+        let mut b = new_pdf(200, 200);
+        b.draw_graphic_box(10, 10, 0, 40, 5, 'B', None, 0, false)
+            .unwrap();
+        b.draw_graphic_box(20, 20, 60, 40, 4, 'B', None, 8, false)
+            .unwrap();
+        b.draw_graphic_circle(100, 20, 20, 4, 'B', None, false)
+            .unwrap();
+        b.draw_graphic_ellipse(20, 80, 60, 40, 4, 'B', None, false)
+            .unwrap();
+        let before_white_fr = b.content.len();
+        b.draw_graphic_box(20, 20, 40, 40, 4, 'W', None, 0, true)
+            .unwrap();
+        b.draw_graphic_circle(20, 20, 15, 4, 'W', None, true)
+            .unwrap();
+        b.draw_graphic_ellipse(20, 20, 40, 20, 4, 'W', None, true)
+            .unwrap();
+        assert_eq!(b.content.len(), before_white_fr);
+
+        let stream = String::from_utf8_lossy(&b.content);
+        // Three hollow shapes must emit even-odd fill `f*` with no white interior clear.
+        assert_eq!(stream.matches("\nf*\n").count(), 3);
+        assert!(!stream.contains("1 1 1 rg"));
+    }
+
+    #[test]
+    fn reverse_print_emits_difference_extgstate_and_page_group() {
+        let mut b = new_pdf(200, 200);
+        b.draw_graphic_box(10, 10, 100, 50, 50, 'B', None, 0, false)
+            .unwrap();
+        b.draw_text(20, 20, '0', Some(24), None, 'N', "HI", true, None)
+            .unwrap();
+        b.draw_code128(10, 80, 'N', 40, 2, 'Y', 'N', 'N', 'N', "1234", true)
+            .unwrap();
+
+        let pdf_bytes = b.finalize().unwrap();
+        let doc = Document::load_mem(&pdf_bytes).unwrap();
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+
+        // Page must carry a Transparency DeviceRGB group.
+        let group = page.get(b"Group").unwrap().as_dict().unwrap();
+        assert_eq!(group.get(b"S").unwrap().as_name().unwrap(), b"Transparency");
+        assert_eq!(group.get(b"CS").unwrap().as_name().unwrap(), b"DeviceRGB");
+
+        // Resources must declare /ExtGState /GS_Diff with /BM /Difference.
+        let res_id = page.get(b"Resources").unwrap().as_reference().unwrap();
+        let res = doc.get_dictionary(res_id).unwrap();
+        let gs_dict = res.get(b"ExtGState").unwrap().as_dict().unwrap();
+        let gs_id = gs_dict.get(b"GS_Diff").unwrap().as_reference().unwrap();
+        let gs = doc.get_dictionary(gs_id).unwrap();
+        assert_eq!(gs.get(b"Type").unwrap().as_name().unwrap(), b"ExtGState");
+        assert_eq!(gs.get(b"BM").unwrap().as_name().unwrap(), b"Difference");
+
+        // Content stream must start with opaque white fill and emit /GS_Diff gs
+        // for both text and barcode HRI.
+        let content_id = page.get(b"Contents").unwrap().as_reference().unwrap();
+        let stream = doc.get_object(content_id).unwrap().as_stream().unwrap();
+        let bytes = stream.decompressed_content().unwrap();
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.starts_with("q\n1 1 1 rg\n0 0 "));
+        assert!(s.matches("/GS_Diff gs\n").count() >= 3); // text + barcode bars + HRI
+        assert!(!s.contains("7 Tr")); // no clipping mode 7 needed
     }
 }

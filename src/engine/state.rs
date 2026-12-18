@@ -3,12 +3,21 @@
 //! This module defines the state machine's internal structures used by the
 //! engine to track modal settings across ZPL commands.
 
-/// Represents the accumulated state for a single ZPL field.
-#[derive(Default)]
+/// Represents the accumulated state for a single ZPL label and active field.
 pub struct ZplInstructionState {
-    /// Field origin coordinates.
+    /// Label home offset (`^LH`), added to every positioned field.
+    pub label_home: ZplInstructionPosition,
+    /// Label-wide reverse printing flag (`^LR`).
+    pub label_reverse: bool,
+    /// Default field orientation (`^FW`), initialized to `'N'`.
+    pub default_orientation: char,
+    /// Default field justification (`^FW`), optional (`0`/`1`/`2`).
+    pub default_justification: Option<u32>,
+    /// Persistent default font (`^CF`), initialized to `'A'`.
+    pub default_font: ZplInstructionFont,
+    /// Field origin coordinates (`^FO`).
     pub position: ZplInstructionPosition,
-    /// Field typeset coordinates.
+    /// Field typeset coordinates (`^FT`).
     pub typeset: ZplInstructionTypeset,
     /// Dimensions for graphic elements or general metrics.
     pub metrics: ZplInstructionMetrics,
@@ -18,9 +27,9 @@ pub struct ZplInstructionState {
     pub attributes: ZplInstructionAttributes,
     /// Algorithm-specific parameters (e.g., QR masks, rounding).
     pub params: ZplInstructionParams,
-    /// Current font configuration.
+    /// Active per-field font configuration (`^A`), reset to `default_font` at `^FS`.
     pub font: ZplInstructionFont,
-    /// Whether reverse printing (white-on-black) is active.
+    /// Whether per-field reverse printing (`^FR`) is active.
     pub reverse: bool,
     /// The string content for text or barcode data.
     pub value: Option<String>,
@@ -38,10 +47,76 @@ pub struct ZplInstructionState {
     pub charset: u32,
     /// Whether the current field position was defined by `^FT` (baseline origin).
     pub is_typeset: bool,
+    /// Tracks whether the immediately preceding command was `^FX`.
+    pub just_saw_comment: bool,
+}
+
+impl Default for ZplInstructionState {
+    fn default() -> Self {
+        Self {
+            label_home: ZplInstructionPosition::default(),
+            label_reverse: false,
+            default_orientation: 'N',
+            default_justification: None,
+            default_font: ZplInstructionFont::default(),
+            position: ZplInstructionPosition::default(),
+            typeset: ZplInstructionTypeset::default(),
+            metrics: ZplInstructionMetrics::default(),
+            barcode_metrics: ZplInstructionMetrics::default(),
+            attributes: ZplInstructionAttributes::default(),
+            params: ZplInstructionParams::default(),
+            font: ZplInstructionFont::default(),
+            reverse: false,
+            value: None,
+            graphic_data: None,
+            instruction_type: None,
+            condition: None,
+            field_block: None,
+            hex_escape: None,
+            charset: 0,
+            is_typeset: false,
+            just_saw_comment: false,
+        }
+    }
+}
+
+impl ZplInstructionState {
+    /// Resets per-field state after `^FS`, preserving label-level defaults and custom colors.
+    pub fn reset_field_state(&mut self) {
+        let text_color = self.font.color.take();
+        let line_color = self.attributes.custom_line_color.take();
+
+        self.position = ZplInstructionPosition::default();
+        self.typeset = ZplInstructionTypeset::default();
+        self.metrics = ZplInstructionMetrics::default();
+        self.attributes = ZplInstructionAttributes {
+            custom_line_color: line_color,
+            ..ZplInstructionAttributes::default()
+        };
+        self.params.rounding = 0;
+        self.params.model = 0;
+        self.params.mask = 0;
+        self.font = self.default_font.clone();
+        self.font.color = text_color;
+        self.reverse = false;
+        self.value = None;
+        self.graphic_data = None;
+        self.instruction_type = None;
+        self.condition = None;
+        self.field_block = None;
+        self.hex_escape = None;
+        self.is_typeset = false;
+        self.just_saw_comment = false;
+    }
+
+    /// Resets all label-scoped state on `^XA` / `^XZ` for clean multi-label isolation.
+    pub fn reset_label_state(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Represents absolute positioning for a field.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct ZplInstructionPosition {
     /// X coordinate in dots.
     pub x: u32,
@@ -50,7 +125,7 @@ pub struct ZplInstructionPosition {
 }
 
 /// Represents typeset positioning for a field.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct ZplInstructionTypeset {
     /// X offset in dots.
     pub x: u32,
@@ -104,9 +179,9 @@ pub struct ZplInstructionParams {
 }
 
 /// Font specification state.
-#[derive(Default)]
+#[derive(Clone)]
 pub struct ZplInstructionFont {
-    /// Font name/identifier.
+    /// Font name/identifier (defaults to `'A'`).
     pub font_name: char,
     /// Font orientation.
     pub orientation: Option<char>,
@@ -116,6 +191,18 @@ pub struct ZplInstructionFont {
     pub width: Option<u32>,
     /// Custom text color in hex format.
     pub color: Option<String>,
+}
+
+impl Default for ZplInstructionFont {
+    fn default() -> Self {
+        Self {
+            font_name: 'A',
+            orientation: None,
+            height: None,
+            width: None,
+            color: None,
+        }
+    }
 }
 
 /// Supported instruction types for rendering.
