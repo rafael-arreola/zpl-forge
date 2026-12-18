@@ -1,111 +1,87 @@
-# ZPL-Forge Examples & Capability Showcase
+# ZPL-Forge Examples & Visual Showcase
 
-This document provides ready-to-run code examples and performance metrics for the `zpl-forge` capability showcase.
+Runnable examples, release-mode timings, and visual previews for `zpl-forge`. Only the lightweight PNG previews embedded here and in [`README.md`](../README.md) are tracked in Git; generated PDFs and Labelary diff outputs are excluded via `.gitignore`.
 
----
+## Showcase Modules
 
-## 🚀 Capability Showcase Modules & Output Files
+Generated via `cargo run --release --example zpl_showcase` (Apple M1 Max, release mode):
 
-`zpl-forge` includes a consolidated showcase suite (`examples/zpl_showcase.rs`) that renders all 5 primary capability modules into PNG and native vector PDF formats.
+| Module | Preview | PNG Time | Native PDF Time | Highlights |
+| :--- | :---: | :---: | :---: | :--- |
+| **1. Shipping Label** | <img src="showcase_01_shipping.png" width="220" alt="Shipping Label" /> | `4.45 ms` | `0.51 ms` | Logistics layout, `^FB` wrapping, `^GB` boxes, Code 128 |
+| **2. Barcode Gallery** | <img src="showcase_02_barcodes.png" width="220" alt="Barcode Gallery" /> | `19.54 ms` | `1.51 ms` | Multi-column gallery across 1D & 2D symbologies (incl. `^BF` MicroPDF417 & `^BK` Codabar) |
+| **3. Graphics & Color** | <img src="showcase_03_graphics.png" width="220" alt="Graphics and Color" /> | `104.12 ms` | `52.28 ms` | `^GF` monochrome bitmap, `^GIC` Base64 color image, `^GTC`/`^GLC` styling |
+| **4. Logic & Custom Fonts** | <img src="showcase_04_logic_and_fonts.png" width="220" alt="Logic and Custom Fonts" /> | `8.20 ms` | `0.61 ms` | `{{var}}` templating, `^IFC` conditions, `^GC`/`^GE`/`^GD` shapes, custom TTF subsetting |
+| **5. Multi-Page Batch** | *(PDF generated locally)* | — | `186.63 ms` | 1,000-page `showcase_05_multi_page.pdf` (`1.95 MB`, `0.187 ms/page`) with XObject deduplication |
 
-### Showcase Summary & Performance Table
+### Custom Fonts Gallery (`examples/custom_fonts.rs`)
 
-| Showcase Module | PNG Output | Native Vector PDF | Output File Artifacts | Features Demonstrated |
-| :--- | :---: | :---: | :--- | :--- |
-| **1. Shipping Label** | `showcase_01_shipping.png` (5.36 ms) | `showcase_01_shipping.pdf` (7.33 ms) | [`examples/showcase_01_shipping.png`](file:///Users/rafael-arreola/sites/rafael-arreola/zpl-forge/examples/showcase_01_shipping.png) | Standard logistics layout, text wrapping, `^GB` boxes, Code 128 barcode |
-| **2. Barcode Gallery** | `showcase_02_barcodes.png` (14.35 ms) | `showcase_02_barcodes.pdf` (10.27 ms) | [`examples/showcase_02_barcodes.png`](file:///Users/rafael-arreola/sites/rafael-arreola/zpl-forge/examples/showcase_02_barcodes.png) | 2-column layout of all 17 1D & 2D barcode symbologies with ZPL command codes & sample data labels |
-| **3. Graphics & Color** | `showcase_03_graphics.png` (6.63 ms) | `showcase_03_graphics.pdf` (4.97 ms) | [`examples/showcase_03_graphics.png`](file:///Users/rafael-arreola/sites/rafael-arreola/zpl-forge/examples/showcase_03_graphics.png) | Monochrome bitmap (`^GF`), Base64 color image (`^GI`), scaling (`^GIC`), custom text/line colors (`^GTC`/`^GLC`) |
-| **4. Logic & Custom Fonts** | `showcase_04_logic_and_fonts.png` (5.57 ms) | `showcase_04_logic_and_fonts.pdf` (4.67 ms) | [`examples/showcase_04_logic_and_fonts.png`](file:///Users/rafael-arreola/sites/rafael-arreola/zpl-forge/examples/showcase_04_logic_and_fonts.png) | Template variables `{{var}}`, `^IFC` conditions, vector shapes (`^GC`/`^GE`/`^GD`), custom TTF font embedding |
-| **5. Multi-Page Batch** | — | `showcase_05_multi_page.pdf` (156.60 ms) | [`examples/showcase_05_multi_page.pdf`](file:///Users/rafael-arreola/sites/rafael-arreola/zpl-forge/examples/showcase_05_multi_page.pdf) | High-throughput 1,000-page vector PDF generation of high-density ZPL-FORGE EXPRESS shipping labels (1.85 MB file size, 0.157 ms/page) |
+<img src="custom_fonts_output.png" width="380" alt="Custom Fonts Output" />
 
-> **Note on Generated Files:** The generated `.png` and `.pdf` output files in `examples/` are excluded from Git version control via `.gitignore`. You can generate all showcase files locally at any time using Cargo.
-
----
-
-## 💻 How to Run Showcase Examples Locally
-
-If you have cloned the repository, you can execute the showcase suite and additional comparison commands directly from your terminal:
+To download the sample TTF files and regenerate this preview:
 
 ```bash
-# 1. Run the main showcase suite (generates all showcase_01..05 files in examples/)
+bash examples/fonts/download_fonts.sh
+cargo run --release --example custom_fonts
+```
+
+## Running Examples & Parity Tools
+
+```bash
+# 1. Regenerate all showcase PNGs and PDFs locally
 cargo run --release --example zpl_showcase
 
-# 2. Run visual comparison suite (generates side-by-side comparison images)
+# 2. Run the visual comparison example
 cargo run --release --example zpl_comparison
 
-# 3. Run full Labelary API visual parity analysis (requires Python 3)
+# 3. Generate Labelary parity report (output_comparisons/parity_report.md, gitignored)
 python3 tools/parity.py --report
 ```
 
----
+## Minimal Code Snippets
 
-## 🎨 Color & Styling Extensions (`^GI`, `^GLC`, `^GTC`)
-
-`zpl-forge` provides extended support for rendering custom colors and full-color images:
-
-- **Base64 Color Images (`^GI` / `^GIC`):** Render full-color JPEG/PNG images encoded in Base64 natively.
-- **Custom Line & Shape Colors (`^GLC#RRGGBB`):** Override default black strokes with custom RGB hex colors.
-- **Custom Text Colors (`^GTC#RRGGBB`):** Style text elements with custom hex colors.
+### Zero-Copy Variables & Reusable Backend (`render_with`)
 
 ```rust
-use zpl_forge::{render_png, render_pdf};
+use zpl_forge::forge::png::PngBackend;
+use zpl_forge::{Resolution, Unit, ZplEngine, ZplForgeBackend};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let zpl_color = r#"
+    let zpl = "^XA^FO50,50^A0N,40,40^FDOrder {{ID}} - {{NAME}}^FS^XZ";
+    let engine = ZplEngine::new(zpl, Unit::Inches(4.0), Unit::Inches(2.0), Resolution::Dpi203)?;
+
+    let mut backend = PngBackend::new().fast();
+    engine.render_with(&mut backend, &[("ID", "1001"), ("NAME", "Ana")])?;
+    let png = backend.finalize()?;
+    std::fs::write("order.png", png)?;
+    Ok(())
+}
+```
+
+### Custom Color Extensions (`^GIC`, `^GLC`, `^GTC`) & Official ZPL Export
+
+```rust
+use zpl_forge::{render_pdf, render_png, to_official_zpl_with};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let zpl = r#"
         ^XA
         ^GLC#FF5733
         ^FO50,50^GB200,100,5^FS
-        
         ^GTC#2E86C1
         ^CF0,40
-        ^FO70,80^FDColor Styled Label^FS
+        ^FO70,80^FDHello {{TARGET}}^FS
         ^XZ
     "#;
 
-    let png_bytes = render_png(zpl_color)?;
-    std::fs::write("examples/showcase_color.png", png_bytes)?;
-
-    let pdf_bytes = render_pdf(zpl_color)?;
-    std::fs::write("examples/showcase_color.pdf", pdf_bytes)?;
+    let _png = render_png(zpl)?;
+    let _pdf = render_pdf(zpl)?;
+    let _official_zpl = to_official_zpl_with(zpl, &[("TARGET", "World")])?;
     Ok(())
 }
 ```
 
----
-
-## 🛠 Ready-to-Run Code Examples
-
-### 1. Basic Quick Start (`examples/basic.rs`)
-
-Simple label generation in both PNG and PDF formats using default embedded fonts.
-
-```rust
-use std::collections::HashMap;
-use zpl_forge::forge::pdf_native::PdfNativeBackend;
-use zpl_forge::forge::png::PngBackend;
-use zpl_forge::{Resolution, Unit, ZplEngine};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let zpl = "^XA^FO50,50^A0N,40,40^FDZPL FORGE QUICKSTART^FS^FO50,110^GB700,5,5^FS^XZ";
-
-    let engine = ZplEngine::new(zpl, Unit::Inches(4.0), Unit::Inches(2.0), Resolution::Dpi203)?;
-
-    let png_bytes = engine.render(PngBackend::new(), &HashMap::new())?;
-    std::fs::write("examples/showcase_basic.png", png_bytes)?;
-
-    let pdf_bytes = engine.render(PdfNativeBackend::new(), &HashMap::new())?;
-    std::fs::write("examples/showcase_basic.pdf", pdf_bytes)?;
-
-    println!("Successfully generated showcase_basic.png and showcase_basic.pdf!");
-    Ok(())
-}
-```
-
----
-
-### 2. External TTF Custom Fonts (`examples/custom_fonts.rs`)
-
-Register and embed custom TrueType fonts (`.ttf`) into label renderings.
+### Custom TTF/OTF Font with Automatic PDF Subsetting
 
 ```rust
 use std::collections::HashMap;
@@ -115,16 +91,15 @@ use zpl_forge::{FontManager, Resolution, Unit, ZplEngine};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut font_manager = FontManager::default();
-    let font_bytes = std::fs::read("examples/fonts/Roboto-Regular.ttf")?;
+    let font_bytes = std::fs::read("examples/fonts/Lato.ttf")?;
+    font_manager.register_font_bytes("Lato", font_bytes, 'L', 'L')?;
 
-    font_manager.register_font("Roboto", &font_bytes, 'A', 'A')?;
-
-    let zpl = "^XA^FO50,50^AAN,50,50^FDRoboto Custom Font^FS^XZ";
+    let zpl = "^XA^FO50,50^ALN,50,50^FDLato Subsetted PDF^FS^XZ";
     let mut engine = ZplEngine::new(zpl, Unit::Inches(4.0), Unit::Inches(2.0), Resolution::Dpi203)?;
     engine.set_fonts(Arc::new(font_manager));
 
     let pdf_bytes = engine.render(PdfNativeBackend::new(), &HashMap::new())?;
-    std::fs::write("examples/showcase_custom_fonts.pdf", pdf_bytes)?;
+    std::fs::write("lato.pdf", pdf_bytes)?;
     Ok(())
 }
 ```
