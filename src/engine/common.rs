@@ -1,20 +1,14 @@
 use std::sync::Arc;
 
 pub use crate::ast::commons::Barcode1DKind;
-pub use crate::template::{IfPredicate, TemplateString};
-
-/// Formats an `[r, g, b]` color tuple as `#RRGGBB` for legacy string-typed backend calls.
-#[inline]
-pub(crate) fn format_hex_color(rgb: [u8; 3]) -> String {
-    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
-}
+pub(crate) use crate::template::{IfPredicate, TemplateString};
 
 /// Represents a self-contained ZPL instruction ready for rendering.
 ///
 /// Unlike AST commands, instructions are calculated based on the cumulative
 /// state of the parser (e.g., coordinates are absolute, fonts are resolved).
 #[derive(Debug)]
-pub enum ZplInstruction {
+pub(crate) enum ZplInstruction {
     /// Starts a new page. Emitted between consecutive `^XA...^XZ` blocks.
     ///
     /// Backends that support multi-page output (PDF) start a fresh page;
@@ -327,6 +321,7 @@ pub enum ZplInstruction {
 
 /// Typed configuration for `^BC` Code 128 rendering.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Code128Config {
     pub orientation: char,
     pub height: u32,
@@ -338,9 +333,23 @@ pub struct Code128Config {
     pub mode: char,
 }
 
+/// Typed configuration for `^B3` Code 39 rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Code39Config {
+    pub orientation: char,
+    pub check_digit: char,
+    pub height: u32,
+    pub module_width: u32,
+    pub ratio: f32,
+    pub interpretation_line: char,
+    pub interpretation_line_above: char,
+}
+
 /// Typed configuration for generic 1-D barcode rendering (`^B1`/`^B2`/`^B5`/`^B8`/`^B9`/
 /// `^BA`/`^BE`/`^BI`/`^BJ`/`^BK`/`^BL`/`^BM`/`^BP`/`^BS`/`^BU`/`^BZ`).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Barcode1DConfig {
     pub kind: Barcode1DKind,
     pub orientation: char,
@@ -355,8 +364,20 @@ pub struct Barcode1DConfig {
     pub stop_char: char,
 }
 
+/// Typed configuration for `^BQ` QR Code rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QrCodeConfig {
+    pub orientation: char,
+    pub model: u32,
+    pub magnification: u32,
+    pub error_correction: char,
+    pub mask: u32,
+}
+
 /// Typed configuration for `^B7` PDF417 rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Pdf417Config {
     pub orientation: char,
     pub row_height: u32,
@@ -367,8 +388,18 @@ pub struct Pdf417Config {
     pub truncate: bool,
 }
 
+/// Typed configuration for `^BF` MicroPDF417 rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MicroPdf417Config {
+    pub orientation: char,
+    pub height: u32,
+    pub mode: u32,
+}
+
 /// Typed configuration for `^BX` Data Matrix rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DataMatrixConfig {
     pub orientation: char,
     pub module_size: u32,
@@ -382,6 +413,7 @@ pub struct DataMatrixConfig {
 
 /// Typed configuration for `^B0` / `^BO` Aztec Code rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AztecConfig<'a> {
     pub orientation: char,
     pub magnification: u32,
@@ -394,6 +426,7 @@ pub struct AztecConfig<'a> {
 
 /// Typed configuration for `^BR` GS1 DataBar / RSS rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Gs1DataBarConfig {
     pub orientation: char,
     pub symbology_type: u32,
@@ -405,6 +438,7 @@ pub struct Gs1DataBarConfig {
 
 /// Typed configuration for `^BB` CODABLOCK rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CodablockConfig {
     pub orientation: char,
     pub row_height: u32,
@@ -417,6 +451,7 @@ pub struct CodablockConfig {
 
 /// Typed configuration for `^B4` Code 49 rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Code49Config {
     pub orientation: char,
     pub row_height: u32,
@@ -427,6 +462,7 @@ pub struct Code49Config {
 
 /// Typed configuration for `^BD` UPS MaxiCode rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MaxiCodeConfig {
     pub mode: u32,
     pub symbol_number: u32,
@@ -435,6 +471,7 @@ pub struct MaxiCodeConfig {
 
 /// Typed configuration for `^BT` TLC39 composite rendering.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Tlc39Config {
     pub orientation: char,
     pub c39_width: u32,
@@ -446,7 +483,7 @@ pub struct Tlc39Config {
 
 /// `^FB` field-block formatting parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextBlock {
+pub(crate) struct TextBlock {
     /// Block width in dots; lines wrap to fit it.
     pub width: u32,
     /// Maximum number of lines (default 1).

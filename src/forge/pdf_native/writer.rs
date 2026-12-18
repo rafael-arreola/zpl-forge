@@ -41,26 +41,22 @@ impl PdfNativeBackend {
 
     // ── colour helpers ─────────────────────────────────────────────
 
-    /// Parse a validated colour into PDF components in 0.0 – 1.0.
-    /// An absent colour is black; malformed values return an error.
-    pub(super) fn parse_hex_color_f64(color: &Option<String>) -> ZplResult<PdfColor> {
-        let [r, g, b] = crate::forge::parse_hex_color(color.as_deref())?;
-        Ok((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+    /// Converts an optional pre-parsed RGB triple into normalized PDF DeviceRGB components.
+    /// An absent colour is black.
+    #[inline]
+    pub(super) fn rgb_to_pdf_color(color: Option<[u8; 3]>) -> PdfColor {
+        let [r, g, b] = color.unwrap_or([0, 0, 0]);
+        (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0)
     }
 
     /// Resolves shape stroke colour for `^GB`/`^GC`/`^GE`/`^GD`.
     ///
-    /// Returns `Ok(None)` for white shapes with `reverse_print` enabled (white
+    /// Returns `None` for white shapes with `reverse_print` enabled (white
     /// has no black ink to invert).
-    pub(super) fn resolve_shape_color(
-        color: char,
-        custom_color: &Option<String>,
-        reverse_print: bool,
-    ) -> ZplResult<Option<PdfColor>> {
-        Ok(
-            resolve_shape_rgb(color, custom_color.as_deref(), reverse_print)?
-                .map(|[r, g, b]| (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0)),
-        )
+    #[inline]
+    pub(super) fn resolve_shape_color(style: &crate::engine::ShapeStyle) -> Option<PdfColor> {
+        resolve_shape_rgb(style.color, style.custom_color, style.reverse_print)
+            .map(|[r, g, b]| (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
     }
 
     // ── low-level PDF operation emitters ────────────────────────────

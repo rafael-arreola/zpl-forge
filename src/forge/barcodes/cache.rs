@@ -5,6 +5,8 @@
 //! Evicts the oldest entries when either [`MAX_ENTRIES`] or [`MAX_BYTES`] is reached
 //! instead of flushing the entire cache wholesale.
 
+#![cfg_attr(not(any(feature = "png", feature = "pdf")), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -293,6 +295,7 @@ impl CacheState {
 }
 
 /// Snapshot of cache occupancy for diagnostics and tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
     /// Current number of cached entries.
@@ -333,6 +336,7 @@ where
 }
 
 /// Returns the current occupancy of the global barcode cache.
+#[cfg(test)]
 pub fn stats() -> CacheStats {
     global_cache()
         .read()

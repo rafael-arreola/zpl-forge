@@ -5,7 +5,7 @@
 //! [`crate::forge::layout`].
 
 use crate::ZplResult;
-use crate::engine::ZplForgeBackend;
+use crate::engine::{TextDraw, ZplForgeBackend};
 use crate::forge::barcodes::{
     BarKind, BarcodeGeometry, BitGrid, EncodedBarcode, HexGrid, HriSpec, HriSplit, LinearBar,
     PostalBar, PostalBarHeight, StackedRow,
@@ -536,17 +536,17 @@ impl PdfNativeBackend {
         );
         let draw_x = tx.max(0.0).round() as u32;
         let draw_y = ty.max(0.0).round() as u32;
-        self.draw_text(
-            draw_x,
-            draw_y,
-            font_char,
-            Some(text_h),
-            Some(text_w),
+        self.draw_text(&TextDraw {
+            x: draw_x,
+            y: draw_y,
+            font: font_char,
+            height: Some(text_h),
+            width: Some(text_w),
             orientation,
             text,
             reverse_print,
-            None,
-        )
+            color: None,
+        })
     }
 
     /// Renders an [`HriSpec`] (plain centered or split EAN/UPC) rotated to match

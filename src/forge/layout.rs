@@ -5,11 +5,9 @@
 //! transforms, barcode anchoring, HRI spacing, MaxiCode finder geometry, shape
 //! color resolution, and coordinate validation.
 
-#![allow(dead_code)] // Removed once Phase B2 wires png and pdf_native to layout.rs
-
 use crate::engine::font::interpretation_metrics;
 use crate::forge::barcodes::HriSpec;
-use crate::limits::{parse_hex_color, validate_raster_dimensions};
+use crate::limits::validate_raster_dimensions;
 use crate::{ZplError, ZplResult};
 
 /// Standard MaxiCode concentric finder ring `(inner, outer)` radii in horizontal
@@ -20,6 +18,7 @@ pub(crate) const MAXICODE_BULLSEYE_RADII: [(f32, f32); 3] =
 /// Maps a local unrotated rectangle `(lx, ly, w, h)` inside a `(full_w, full_h)`
 /// symbol box anchored at `(base_x, base_y)` to absolute coordinates matching
 /// ZPL orientations `'N'`, `'R'`, `'I'`, and `'B'`.
+#[cfg(any(feature = "pdf", test))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transform_rect(
@@ -47,6 +46,7 @@ pub(crate) fn transform_rect(
 }
 
 /// Integer counterpart of [`transform_rect`] for pixel-aligned raster rendering.
+#[cfg(any(feature = "png", test))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transform_rect_i32(
@@ -177,32 +177,29 @@ pub(crate) fn compute_hri_layout(
 /// Resolves shape stroke/fill RGB color for `^GB`/`^GC`/`^GE`/`^GD`.
 ///
 /// Semantics shared by PNG and PDF backends:
-/// - `custom_color = Some(hex)` parses `#RGB`/`RGB`/`#RRGGBB`/`RRGGBB` and takes
-///   precedence over `color` and `reverse_print`.
-/// - `color == 'W'` with `reverse_print == true` returns `Ok(None)` (skip draw:
+/// - `custom_color = Some(rgb)` takes precedence over `color` and `reverse_print`.
+/// - `color == 'W'` with `reverse_print == true` returns `None` (skip draw:
 ///   white has no black ink to invert).
-/// - `color == 'W'` with `reverse_print == false` returns `Ok(Some([255, 255, 255]))`.
-/// - Any other `color` returns `Ok(Some([0, 0, 0]))`.
+/// - `color == 'W'` with `reverse_print == false` returns `Some([255, 255, 255])`.
+/// - Any other `color` returns `Some([0, 0, 0])`.
+#[inline]
 pub(crate) fn resolve_shape_rgb(
     color: char,
-    custom_color: Option<&str>,
+    custom_color: Option<[u8; 3]>,
     reverse_print: bool,
-) -> ZplResult<Option<[u8; 3]>> {
-    if let Some(custom) = custom_color {
-        return Ok(Some(parse_hex_color(Some(custom))?));
+) -> Option<[u8; 3]> {
+    if let Some(rgb) = custom_color {
+        return Some(rgb);
     }
     if color == 'W' {
-        return if reverse_print {
-            Ok(None)
-        } else {
-            Ok(Some([255, 255, 255]))
-        };
+        return (!reverse_print).then_some([255, 255, 255]);
     }
-    Ok(Some([0, 0, 0]))
+    Some([0, 0, 0])
 }
 
 /// Validates dimensions against `MAX_RASTER_DIM` and checks that `x + width` and
 /// `y + height` fit within `i32::MAX` (required by `i32`-based rotation helpers).
+#[cfg(any(feature = "png", test))]
 pub(crate) fn validate_draw_bounds(x: u32, y: u32, width: u32, height: u32) -> ZplResult<()> {
     validate_bounds("Drawing", x, y, width, height)
 }
@@ -377,28 +374,18 @@ mod tests {
 
     #[test]
     fn resolve_shape_rgb_matches_backend_semantics() {
+        assert_eq!(resolve_shape_rgb('B', None, false), Some([0, 0, 0]));
+        assert_eq!(resolve_shape_rgb('B', None, true), Some([0, 0, 0]));
+        assert_eq!(resolve_shape_rgb('W', None, false), Some([255, 255, 255]));
+        assert_eq!(resolve_shape_rgb('W', None, true), None);
         assert_eq!(
-            resolve_shape_rgb('B', None, false).unwrap(),
-            Some([0, 0, 0])
-        );
-        assert_eq!(resolve_shape_rgb('B', None, true).unwrap(), Some([0, 0, 0]));
-        assert_eq!(
-            resolve_shape_rgb('W', None, false).unwrap(),
-            Some([255, 255, 255])
-        );
-        assert_eq!(resolve_shape_rgb('W', None, true).unwrap(), None);
-        assert_eq!(
-            resolve_shape_rgb('W', Some("#1a2b3c"), true).unwrap(),
+            resolve_shape_rgb('W', Some([0x1a, 0x2b, 0x3c]), true),
             Some([0x1a, 0x2b, 0x3c])
         );
         assert_eq!(
-            resolve_shape_rgb('B', Some("f0a"), false).unwrap(),
+            resolve_shape_rgb('B', Some([0xff, 0x00, 0xaa]), false),
             Some([0xff, 0x00, 0xaa])
         );
-        assert!(matches!(
-            resolve_shape_rgb('B', Some("nope"), false),
-            Err(ZplError::BackendError(_))
-        ));
     }
 
     #[test]

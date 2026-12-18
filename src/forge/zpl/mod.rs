@@ -8,9 +8,11 @@ mod document;
 mod gfa_cache;
 mod transpile;
 
+#[cfg(test)]
+pub(crate) use crate::template::IfPredicate;
 pub use crate::template::{
-    DiagnosticKind, DiagnosticSeverity, FnResolver, IfPredicate, MissingVariablePolicy,
-    VariableResolver, ZplDiagnostic,
+    DiagnosticKind, DiagnosticSeverity, FnResolver, MissingVariablePolicy, VariableResolver,
+    ZplDiagnostic,
 };
 pub use document::ZplDocument;
 pub(crate) use transpile::{transpile_commands, transpile_commands_with_policy};
@@ -18,6 +20,7 @@ pub(crate) use transpile::{transpile_commands, transpile_commands_with_policy};
 /// Binarization strategy used when converting custom color images (`^GIC`)
 /// into official monochrome `^GFA` graphic fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MonochromeMode {
     /// Simple luminance threshold: pixels with luminance `< threshold` become
     /// black (`1`), otherwise white (`0`). Defaults to `128`, matching `tools::zpl_encode`.
@@ -35,6 +38,7 @@ impl Default for MonochromeMode {
 /// Options controlling how `zpl-forge` templates and custom extensions are
 /// lowered into official ZPL II text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ZplExportOptions {
     /// Binarization method for `^GIC` -> `^GFA` conversion.
     pub monochrome_mode: MonochromeMode,

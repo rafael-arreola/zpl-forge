@@ -120,6 +120,12 @@ impl ZplEngine {
         self.fonts = Some(fonts);
     }
 
+    /// Configures the font manager to be used during rendering (builder pattern).
+    pub fn with_fonts(mut self, fonts: Arc<font::FontManager>) -> Self {
+        self.fonts = Some(fonts);
+        self
+    }
+
     fn page_dimensions(&self) -> ZplResult<(u32, u32)> {
         let dpi = self.resolution.dpi();
         if !dpi.is_finite() || dpi <= 0.0 {
@@ -296,17 +302,17 @@ impl ZplEngine {
                         } else {
                             (*x, *y)
                         };
-                        backend.draw_text(
-                            tx,
-                            ty,
-                            *font,
-                            *height,
-                            *width,
-                            *orientation,
-                            &resolved,
-                            *reverse_print,
-                            color.map(common::format_hex_color),
-                        )?;
+                        backend.draw_text(&backend::TextDraw {
+                            x: tx,
+                            y: ty,
+                            font: *font,
+                            height: *height,
+                            width: *width,
+                            orientation: *orientation,
+                            text: &resolved,
+                            reverse_print: *reverse_print,
+                            color: *color,
+                        })?;
                         continue;
                     };
 
@@ -379,17 +385,17 @@ impl ZplEngine {
                                     words.iter().zip(word_widths.iter()).enumerate()
                                 {
                                     let (dx, dy) = rotated_offset(cursor, ww, ly);
-                                    backend.draw_text(
-                                        coordinate(base_x, dx)?,
-                                        coordinate(base_y, dy)?,
-                                        *font,
-                                        *height,
-                                        *width,
-                                        *orientation,
-                                        word,
-                                        *reverse_print,
-                                        color.map(common::format_hex_color),
-                                    )?;
+                                    backend.draw_text(&backend::TextDraw {
+                                        x: coordinate(base_x, dx)?,
+                                        y: coordinate(base_y, dy)?,
+                                        font: *font,
+                                        height: *height,
+                                        width: *width,
+                                        orientation: *orientation,
+                                        text: word,
+                                        reverse_print: *reverse_print,
+                                        color: *color,
+                                    })?;
                                     if (wi as i64) < gaps {
                                         let extra = if (wi as i64) < remainder { 1 } else { 0 };
                                         cursor += ww + base_gap + extra;
@@ -406,17 +412,17 @@ impl ZplEngine {
                             _ => indent,
                         };
                         let (dx, dy) = rotated_offset(jx, lw, ly);
-                        backend.draw_text(
-                            coordinate(base_x, dx)?,
-                            coordinate(base_y, dy)?,
-                            *font,
-                            *height,
-                            *width,
-                            *orientation,
-                            &line.text,
-                            *reverse_print,
-                            color.map(common::format_hex_color),
-                        )?;
+                        backend.draw_text(&backend::TextDraw {
+                            x: coordinate(base_x, dx)?,
+                            y: coordinate(base_y, dy)?,
+                            font: *font,
+                            height: *height,
+                            width: *width,
+                            orientation: *orientation,
+                            text: &line.text,
+                            reverse_print: *reverse_print,
+                            color: *color,
+                        })?;
                     }
                 }
                 common::ZplInstruction::GraphicBox {
@@ -436,17 +442,12 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_graphic_box(
-                        gx,
-                        gy,
-                        *width,
-                        *height,
-                        *thickness,
-                        *color,
-                        custom_color.map(common::format_hex_color),
-                        *rounding,
-                        *reverse_print,
-                    )?;
+                    let style = backend::ShapeStyle {
+                        color: *color,
+                        custom_color: *custom_color,
+                        reverse_print: *reverse_print,
+                    };
+                    backend.draw_box(gx, gy, *width, *height, *thickness, *rounding, &style)?;
                 }
                 common::ZplInstruction::GraphicCircle {
                     condition: _,
@@ -463,15 +464,12 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_graphic_circle(
-                        gx,
-                        gy,
-                        *radius,
-                        *thickness,
-                        *color,
-                        custom_color.map(common::format_hex_color),
-                        *reverse_print,
-                    )?;
+                    let style = backend::ShapeStyle {
+                        color: *color,
+                        custom_color: *custom_color,
+                        reverse_print: *reverse_print,
+                    };
+                    backend.draw_circle(gx, gy, *radius, *thickness, &style)?;
                 }
                 common::ZplInstruction::GraphicEllipse {
                     condition: _,
@@ -489,16 +487,12 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_graphic_ellipse(
-                        gx,
-                        gy,
-                        *width,
-                        *height,
-                        *thickness,
-                        *color,
-                        custom_color.map(common::format_hex_color),
-                        *reverse_print,
-                    )?;
+                    let style = backend::ShapeStyle {
+                        color: *color,
+                        custom_color: *custom_color,
+                        reverse_print: *reverse_print,
+                    };
+                    backend.draw_ellipse(gx, gy, *width, *height, *thickness, &style)?;
                 }
                 common::ZplInstruction::GraphicField {
                     condition: _,
@@ -536,10 +530,13 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_code128_with_config(
-                        bx,
-                        by,
-                        common::Code128Config {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Code128(common::Code128Config {
                             orientation: *orientation,
                             height: *height,
                             module_width: *module_width,
@@ -548,10 +545,8 @@ impl ZplEngine {
                             interpretation_line_above: *interpretation_line_above,
                             check_digit: *check_digit,
                             mode: *mode,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::QRCode {
                     condition: _,
@@ -565,17 +560,20 @@ impl ZplEngine {
                     data,
                     reverse_print,
                 } => {
-                    backend.draw_qr_code(
-                        *x,
-                        *y,
-                        *orientation,
-                        *model,
-                        *magnification,
-                        *error_correction,
-                        *mask,
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: *x,
+                        y: *y,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::QrCode(common::QrCodeConfig {
+                            orientation: *orientation,
+                            model: *model,
+                            magnification: *magnification,
+                            error_correction: *error_correction,
+                            mask: *mask,
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::Barcode1D {
                     condition: _,
@@ -600,10 +598,13 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_barcode_1d_with_config(
-                        bx,
-                        by,
-                        common::Barcode1DConfig {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Barcode1D(common::Barcode1DConfig {
                             kind: *kind,
                             orientation: *orientation,
                             height: *height,
@@ -615,10 +616,8 @@ impl ZplEngine {
                             interpretation_line_above: *interpretation_line_above,
                             start_char: *start_char,
                             stop_char: *stop_char,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::GraphicDiagonal {
                     condition: _,
@@ -637,16 +636,19 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_graphic_diagonal(
+                    let style = backend::ShapeStyle {
+                        color: *color,
+                        custom_color: *custom_color,
+                        reverse_print: *reverse_print,
+                    };
+                    backend.draw_diagonal(
                         gx,
                         gy,
                         *width,
                         *height,
                         *thickness,
-                        *color,
-                        custom_color.map(common::format_hex_color),
                         *diagonal_orientation,
-                        *reverse_print,
+                        &style,
                     )?;
                 }
                 common::ZplInstruction::DataMatrix {
@@ -664,10 +666,13 @@ impl ZplEngine {
                     data,
                     reverse_print,
                 } => {
-                    backend.draw_datamatrix_with_config(
-                        *x,
-                        *y,
-                        common::DataMatrixConfig {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: *x,
+                        y: *y,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::DataMatrix(common::DataMatrixConfig {
                             orientation: *orientation,
                             module_size: *module_size,
                             quality: *quality,
@@ -676,10 +681,8 @@ impl ZplEngine {
                             format_id: *format_id,
                             escape_char: *escape_char,
                             aspect_ratio: *aspect_ratio,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::Pdf417 {
                     condition: _,
@@ -700,10 +703,13 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_pdf417_with_config(
-                        bx,
-                        by,
-                        common::Pdf417Config {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Pdf417(common::Pdf417Config {
                             orientation: *orientation,
                             row_height: *row_height,
                             module_width: *module_width,
@@ -711,10 +717,8 @@ impl ZplEngine {
                             columns: *columns,
                             rows: *rows,
                             truncate: *truncate,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::Code39 {
                     condition: _,
@@ -735,19 +739,22 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_code39(
-                        bx,
-                        by,
-                        *orientation,
-                        *check_digit,
-                        *height,
-                        *module_width,
-                        *ratio,
-                        *interpretation_line,
-                        *interpretation_line_above,
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Code39(common::Code39Config {
+                            orientation: *orientation,
+                            check_digit: *check_digit,
+                            height: *height,
+                            module_width: *module_width,
+                            ratio: *ratio,
+                            interpretation_line: *interpretation_line,
+                            interpretation_line_above: *interpretation_line_above,
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::CustomImage {
                     condition: _,
@@ -762,7 +769,7 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_graphic_image_custom(
+                    backend.draw_custom_image(
                         gx,
                         gy,
                         *width,
@@ -785,15 +792,18 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_micropdf417(
-                        bx,
-                        by,
-                        *orientation,
-                        *height,
-                        *mode,
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::MicroPdf417(common::MicroPdf417Config {
+                            orientation: *orientation,
+                            height: *height,
+                            mode: *mode,
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::AztecCode {
                     condition: _,
@@ -809,10 +819,13 @@ impl ZplEngine {
                     data,
                     reverse_print,
                 } => {
-                    backend.draw_aztec_with_config(
-                        *x,
-                        *y,
-                        common::AztecConfig {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: *x,
+                        y: *y,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Aztec(common::AztecConfig {
                             orientation: *orientation,
                             magnification: *magnification,
                             extended_channel: *extended_channel,
@@ -820,10 +833,8 @@ impl ZplEngine {
                             menu_symbol: *menu_symbol,
                             symbols_count: *symbols_count,
                             id_field: id_field.as_deref(),
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::GS1DataBar {
                     condition: _,
@@ -843,20 +854,21 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_gs1_databar(
-                        bx,
-                        by,
-                        common::Gs1DataBarConfig {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Gs1DataBar(common::Gs1DataBarConfig {
                             orientation: *orientation,
                             symbology_type: *symbology_type,
                             magnification: *magnification,
                             separator_height: *separator_height,
                             height: *height,
                             segment_width: *segment_width,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::Codablock {
                     condition: _,
@@ -877,10 +889,13 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_codablock(
-                        bx,
-                        by,
-                        common::CodablockConfig {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Codablock(common::CodablockConfig {
                             orientation: *orientation,
                             row_height: *row_height,
                             module_width: *module_width,
@@ -888,10 +903,8 @@ impl ZplEngine {
                             columns: *columns,
                             rows: *rows,
                             mode: *mode,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::Code49 {
                     condition: _,
@@ -910,19 +923,20 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_code49(
-                        bx,
-                        by,
-                        common::Code49Config {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Code49(common::Code49Config {
                             orientation: *orientation,
                             row_height: *row_height,
                             module_width: *module_width,
                             interpretation_line: *interpretation_line,
                             mode: *mode,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::MaxiCode {
                     condition: _,
@@ -934,17 +948,18 @@ impl ZplEngine {
                     data,
                     reverse_print,
                 } => {
-                    backend.draw_maxicode(
-                        *x,
-                        *y,
-                        common::MaxiCodeConfig {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: *x,
+                        y: *y,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::MaxiCode(common::MaxiCodeConfig {
                             mode: *mode,
                             symbol_number: *symbol_number,
                             total_symbols: *total_symbols,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
                 common::ZplInstruction::Tlc39 {
                     condition: _,
@@ -964,20 +979,21 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_tlc39(
-                        bx,
-                        by,
-                        common::Tlc39Config {
+                    let resolved = data.resolve(variables, policy)?;
+                    backend.draw_barcode(&backend::BarcodeDraw {
+                        x: bx,
+                        y: by,
+                        data: &resolved,
+                        reverse_print: *reverse_print,
+                        spec: backend::BarcodeSpec::Tlc39(common::Tlc39Config {
                             orientation: *orientation,
                             c39_width: *c39_width,
                             c39_ratio: *c39_ratio,
                             c39_height: *c39_height,
                             mpdf_width: *mpdf_width,
                             mpdf_row_height: *mpdf_row_height,
-                        },
-                        &data.resolve(variables, policy)?,
-                        *reverse_print,
-                    )?;
+                        }),
+                    })?;
                 }
             }
         }
@@ -1080,7 +1096,7 @@ mod tests {
     struct CountingBackend {
         resets: usize,
         texts: Vec<String>,
-        colors: Vec<Option<String>>,
+        colors: Vec<Option<[u8; 3]>>,
     }
 
     impl CountingBackend {
@@ -1101,23 +1117,45 @@ mod tests {
             self.texts.clear();
             self.colors.clear();
         }
-        fn draw_text(
-            &mut self,
-            _x: u32,
-            _y: u32,
-            _font: char,
-            _h: Option<u32>,
-            _w: Option<u32>,
-            _o: char,
-            text: &str,
-            _rev: bool,
-            color: Option<String>,
-        ) -> ZplResult<()> {
-            self.texts.push(text.to_owned());
-            self.colors.push(color);
+        fn draw_text(&mut self, draw: &backend::TextDraw<'_>) -> ZplResult<()> {
+            self.texts.push(draw.text.to_owned());
+            self.colors.push(draw.color);
             Ok(())
         }
-        fn draw_graphic_box(
+        fn draw_box(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &backend::ShapeStyle,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_circle(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &backend::ShapeStyle,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_ellipse(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: &backend::ShapeStyle,
+        ) -> ZplResult<()> {
+            Ok(())
+        }
+        fn draw_diagonal(
             &mut self,
             _: u32,
             _: u32,
@@ -1125,34 +1163,7 @@ mod tests {
             _: u32,
             _: u32,
             _: char,
-            _: Option<String>,
-            _: u32,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_graphic_circle(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: char,
-            _: Option<String>,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_graphic_ellipse(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: char,
-            _: Option<String>,
-            _: bool,
+            _: &backend::ShapeStyle,
         ) -> ZplResult<()> {
             Ok(())
         }
@@ -1167,115 +1178,10 @@ mod tests {
         ) -> ZplResult<()> {
             Ok(())
         }
-        fn draw_graphic_image_custom(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: &str,
-        ) -> ZplResult<()> {
+        fn draw_custom_image(&mut self, _: u32, _: u32, _: u32, _: u32, _: &str) -> ZplResult<()> {
             Ok(())
         }
-        fn draw_code128(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: char,
-            _: u32,
-            _: u32,
-            _: char,
-            _: char,
-            _: char,
-            _: char,
-            _: &str,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_qr_code(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: char,
-            _: u32,
-            _: u32,
-            _: char,
-            _: u32,
-            _: &str,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_barcode_1d(
-            &mut self,
-            _: common::Barcode1DKind,
-            _: u32,
-            _: u32,
-            _: char,
-            _: u32,
-            _: u32,
-            _: f32,
-            _: char,
-            _: char,
-            _: char,
-            _: &str,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_graphic_diagonal(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: char,
-            _: Option<String>,
-            _: char,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_datamatrix(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: char,
-            _: u32,
-            _: &str,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_pdf417(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: char,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: &str,
-            _: bool,
-        ) -> ZplResult<()> {
-            Ok(())
-        }
-        fn draw_code39(
-            &mut self,
-            _: u32,
-            _: u32,
-            _: char,
-            _: char,
-            _: u32,
-            _: u32,
-            _: f32,
-            _: char,
-            _: char,
-            _: &str,
-            _: bool,
-        ) -> ZplResult<()> {
+        fn draw_barcode(&mut self, _: &backend::BarcodeDraw<'_>) -> ZplResult<()> {
             Ok(())
         }
         fn finalize(&mut self) -> ZplResult<Vec<u8>> {
@@ -1330,7 +1236,7 @@ mod tests {
             .unwrap();
         assert_eq!(backend.resets, 1);
         assert_eq!(backend.texts, vec!["Ada", "VIP", "OK"]);
-        assert_eq!(backend.colors[0].as_deref(), Some("#FF00AA"));
+        assert_eq!(backend.colors[0], Some([0xFF, 0x00, 0xAA]));
 
         engine
             .render_with(&mut backend, &[("banned", "yes")])

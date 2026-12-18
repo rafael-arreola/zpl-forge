@@ -202,7 +202,7 @@ const INTERPRETATION_GAP: u32 = 6;
 /// raw TTF/OTF headers or tables.
 #[cfg(feature = "pdf")]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PdfFontMeta {
+pub(crate) struct PdfFontMeta {
     /// `true` for OpenType/CFF (`CFF ` table), `false` for TrueType (`glyf`/`loca`).
     pub is_cff: bool,
     /// Design units per em from the `head` table.
@@ -365,7 +365,7 @@ impl PdfFontMeta {
 
 /// Immutable font entry stored inside [`FontManager`] and shared across renders.
 #[derive(Debug)]
-pub struct FontEntry {
+pub(crate) struct FontEntry {
     /// Raw TTF/OTF bytes: borrowed `'static` for embedded fonts, owned for custom fonts.
     pub bytes: Cow<'static, [u8]>,
     /// Parsed `ab_glyph` font handle for layout and rasterization.
@@ -454,14 +454,14 @@ impl FontManager {
     }
 
     /// Retrieves the immutable [`FontEntry`] for a font by its ZPL identifier.
-    pub fn get_font_entry(&self, name: &str) -> Option<&FontEntry> {
+    pub(crate) fn get_font_entry(&self, name: &str) -> Option<&FontEntry> {
         let font_name = self.font_map.get(name)?;
         self.font_index.get(font_name).map(Arc::as_ref)
     }
 
     /// Resolves a ZPL identifier (falling back to ZPL II default font `'A'` when
     /// unmapped) to its `(internal_name, &FontEntry)`.
-    pub fn resolve_font_entry(&self, name: &str) -> Option<(&str, &FontEntry)> {
+    pub(crate) fn resolve_font_entry(&self, name: &str) -> Option<(&str, &FontEntry)> {
         let font_name = self
             .font_map
             .get(name)

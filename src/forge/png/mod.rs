@@ -21,20 +21,10 @@ use imageproc::drawing::draw_text_mut;
 
 use self::canvas::{Canvas, inside_rounded_rect};
 use self::gic_cache::{CachedGicImage, decode_resize_gic_cached};
-use crate::engine::{
-    AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code49Config, Code128Config,
-    DataMatrixConfig, FontManager, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Tlc39Config,
-    ZplForgeBackend,
-};
-use crate::forge::barcodes::cache::{
-    CACHE_AZTEC, CACHE_BARCODE_1D, CACHE_CODABLOCK, CACHE_CODE39, CACHE_CODE49, CACHE_CODE128,
-    CACHE_DATAMATRIX, CACHE_GS1_DATABAR, CACHE_MAXICODE, CACHE_MICROPDF417, CACHE_PDF417,
-    CACHE_QRCODE, CACHE_TLC39, CacheKey, ParamsHash, barcode_1d_kind_tag, get_or_encode,
-};
+use crate::engine::{BarcodeDraw, BarcodeSpec, FontManager, ShapeStyle, TextDraw, ZplForgeBackend};
 use crate::forge::layout::{resolve_shape_rgb, validate_draw_bounds};
 use crate::forge::{
-    MAX_IMAGE_DIMENSION, QR_ORIGIN_Y_OFFSET, barcodes, bitmap_size, parse_hex_color,
-    validate_raster_dimensions,
+    MAX_IMAGE_DIMENSION, QR_ORIGIN_Y_OFFSET, barcodes, bitmap_size, validate_raster_dimensions,
 };
 use crate::{ZplError, ZplResult};
 
@@ -190,19 +180,19 @@ impl ZplForgeBackend for PngBackend {
         self.font_manager = Some(font_manager);
     }
 
-    fn draw_text(
-        &mut self,
-        x: u32,
-        y: u32,
-        font: char,
-        height: Option<u32>,
-        width: Option<u32>,
-        orientation: char,
-        text: &str,
-        reverse_print: bool,
-        color: Option<String>,
-    ) -> ZplResult<()> {
-        let text_color = Rgb(parse_hex_color(color.as_deref())?);
+    fn draw_text(&mut self, draw: &TextDraw<'_>) -> ZplResult<()> {
+        let TextDraw {
+            x,
+            y,
+            font,
+            height,
+            width,
+            orientation,
+            text,
+            reverse_print,
+            color,
+        } = *draw;
+        let text_color = Rgb(color.unwrap_or([0, 0, 0]));
         if text.is_empty() {
             return Ok(());
         }
@@ -402,17 +392,15 @@ impl ZplForgeBackend for PngBackend {
         Ok(())
     }
 
-    fn draw_graphic_box(
+    fn draw_box(
         &mut self,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         thickness: u32,
-        color: char,
-        custom_color: Option<String>,
         rounding: u32,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
         let w = max(max(width, thickness), 1);
         let h = max(max(height, thickness), 1);
@@ -420,7 +408,8 @@ impl ZplForgeBackend for PngBackend {
         let r_out = (rounding.min(8) as f32 / 8.0) * (w.min(h) as f32 * 0.5);
         validate_draw_bounds(x, y, w, h)?;
 
-        let Some(draw_rgb) = resolve_shape_rgb(color, custom_color.as_deref(), reverse_print)?
+        let reverse_print = style.reverse_print;
+        let Some(draw_rgb) = resolve_shape_rgb(style.color, style.custom_color, reverse_print)
         else {
             return Ok(());
         };
@@ -492,15 +481,13 @@ impl ZplForgeBackend for PngBackend {
         Ok(())
     }
 
-    fn draw_graphic_circle(
+    fn draw_circle(
         &mut self,
         x: u32,
         y: u32,
         radius: u32,
         thickness: u32,
-        color: char,
-        custom_color: Option<String>,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
         if radius == 0 {
             return Ok(());
@@ -508,41 +495,25 @@ impl ZplForgeBackend for PngBackend {
         let diameter = radius
             .checked_mul(2)
             .ok_or_else(|| ZplError::BackendError("Circle dimensions overflow".into()))?;
-        let res = self.canvas.draw_ellipse_ring(
-            x,
-            y,
-            diameter,
-            diameter,
-            thickness,
-            color,
-            custom_color,
-            reverse_print,
-        );
+        let res = self
+            .canvas
+            .draw_ellipse_ring(x, y, diameter, diameter, thickness, style);
         self.has_color = self.canvas.is_rgb();
         res
     }
 
-    fn draw_graphic_ellipse(
+    fn draw_ellipse(
         &mut self,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         thickness: u32,
-        color: char,
-        custom_color: Option<String>,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
-        let res = self.canvas.draw_ellipse_ring(
-            x,
-            y,
-            width,
-            height,
-            thickness,
-            color,
-            custom_color,
-            reverse_print,
-        );
+        let res = self
+            .canvas
+            .draw_ellipse_ring(x, y, width, height, thickness, style);
         self.has_color = self.canvas.is_rgb();
         res
     }
@@ -652,7 +623,7 @@ impl ZplForgeBackend for PngBackend {
         Ok(())
     }
 
-    fn draw_graphic_image_custom(
+    fn draw_custom_image(
         &mut self,
         x: u32,
         y: u32,
@@ -693,562 +664,134 @@ impl ZplForgeBackend for PngBackend {
         Ok(())
     }
 
-    fn draw_code128(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        module_width: u32,
-        interpretation_line: char,
-        interpretation_line_above: char,
-        check_digit: char,
-        mode: char,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.draw_code128_with_config(
-            x,
-            y,
-            Code128Config {
-                orientation,
-                height,
-                module_width,
-                ratio: 0.0,
-                interpretation_line,
-                interpretation_line_above,
-                check_digit,
-                mode,
-            },
-            data,
-            reverse_print,
-        )
-    }
-
-    fn draw_code128_with_config(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: Code128Config,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        Self::validate_barcode_input(cfg.height, cfg.module_width, data)?;
-        let mut h = ParamsHash::new();
-        h.write_char(cfg.orientation);
-        h.write_char(cfg.interpretation_line);
-        h.write_char(cfg.interpretation_line_above);
-        h.write_char(cfg.check_digit);
-        h.write_char(cfg.mode);
-        let key = CacheKey::new(CACHE_CODE128, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_code128(&cfg, data))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            cfg.height,
-            cfg.module_width.max(1),
-            cfg.module_width.max(1),
-            cfg.height.max(1),
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_qr_code(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        model: u32,
-        magnification: u32,
-        error_correction: char,
-        mask: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let mag = max(magnification, 1);
-        Self::validate_barcode_input(mag, mag, data)?;
-        let mask_opt = (mask <= 7).then_some(mask);
-        let mut h = ParamsHash::new();
-        h.write_char(error_correction);
-        h.write_u32(model);
-        h.write_opt_u32(mask_opt);
-        let key = CacheKey::new(CACHE_QRCODE, h.finish(), data);
-        let encoded = get_or_encode(key, || {
-            barcodes::encode_qrcode(error_correction, model, mag, mask_opt, data)
-        })?;
-        let y = y
-            .checked_add(QR_ORIGIN_Y_OFFSET)
-            .ok_or_else(|| ZplError::BackendError("QR origin coordinates overflow".into()))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            orientation,
-            mag,
-            mag,
-            mag,
-            mag,
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_datamatrix(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        module_size: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.draw_datamatrix_with_config(
-            x,
-            y,
-            DataMatrixConfig {
-                orientation,
-                module_size,
-                quality: 200,
-                columns: None,
-                rows: None,
-                format_id: None,
-                escape_char: None,
-                aspect_ratio: None,
-            },
-            data,
-            reverse_print,
-        )
-    }
-
-    fn draw_datamatrix_with_config(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: DataMatrixConfig,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let m = max(cfg.module_size, 1);
-        Self::validate_barcode_input(m, m, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(cfg.quality);
-        h.write_opt_u32(cfg.columns);
-        h.write_opt_u32(cfg.rows);
-        h.write_opt_u32(cfg.format_id);
-        h.write_opt_char(cfg.escape_char);
-        h.write_opt_u32(cfg.aspect_ratio);
-        let key = CacheKey::new(CACHE_DATAMATRIX, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_datamatrix(&cfg, data))?;
-        self.render_encoded_barcode(x, y, cfg.orientation, m, m, m, m, &encoded, reverse_print)
-    }
-
-    fn draw_pdf417(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        row_height: u32,
-        module_width: u32,
-        security_level: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.draw_pdf417_with_config(
-            x,
-            y,
-            Pdf417Config {
-                orientation,
-                row_height,
-                module_width,
-                security_level,
-                columns: None,
-                rows: None,
-                truncate: false,
-            },
-            data,
-            reverse_print,
-        )
-    }
-
-    fn draw_pdf417_with_config(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: Pdf417Config,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let cw = max(cfg.module_width, 1);
-        let ch = max(cfg.row_height, 1);
-        Self::validate_barcode_input(ch, cw, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(cfg.security_level);
-        h.write_opt_u32(cfg.columns);
-        h.write_opt_u32(cfg.rows);
-        h.write_bool(cfg.truncate);
-        let key = CacheKey::new(CACHE_PDF417, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_pdf417(&cfg, data))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            ch,
-            cw,
-            cw,
-            ch,
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_micropdf417(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        mode: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let ch = max(height, 1);
-        let cw = 2u32;
-        Self::validate_barcode_input(ch, cw, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(mode);
-        let key = CacheKey::new(CACHE_MICROPDF417, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_micropdf417(mode, data))?;
-        self.render_encoded_barcode(x, y, orientation, ch, cw, cw, ch, &encoded, reverse_print)
-    }
-
-    fn draw_aztec_code(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        magnification: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.draw_aztec_with_config(
-            x,
-            y,
-            AztecConfig {
-                orientation,
-                magnification,
-                extended_channel: false,
-                ecc_percent: 0,
-                menu_symbol: false,
-                symbols_count: 1,
-                id_field: None,
-            },
-            data,
-            reverse_print,
-        )
-    }
-
-    fn draw_aztec_with_config(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: AztecConfig<'_>,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let m = max(cfg.magnification, 1);
-        Self::validate_barcode_input(m, m, data)?;
-        let mut h = ParamsHash::new();
-        h.write_bool(cfg.extended_channel);
-        h.write_u32(cfg.ecc_percent);
-        h.write_bool(cfg.menu_symbol);
-        h.write_u32(cfg.symbols_count);
-        if let Some(id) = cfg.id_field {
-            h.write_bytes(&[1]);
-            h.write_bytes(id.as_bytes());
-        } else {
-            h.write_bytes(&[0]);
-        }
-        let key = CacheKey::new(CACHE_AZTEC, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_aztec(&cfg, data))?;
-        self.render_encoded_barcode(x, y, cfg.orientation, m, m, m, m, &encoded, reverse_print)
-    }
-
-    fn draw_code39(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        check_digit: char,
-        height: u32,
-        module_width: u32,
-        ratio: f32,
-        interpretation_line: char,
-        interpretation_line_above: char,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        Self::validate_barcode_input(height, module_width, data)?;
-        let mw = module_width.max(1);
-        let mut h = ParamsHash::new();
-        h.write_char(orientation);
-        h.write_char(check_digit);
-        h.write_f32(ratio);
-        h.write_char(interpretation_line);
-        h.write_char(interpretation_line_above);
-        let key = CacheKey::new(CACHE_CODE39, h.finish(), data);
-        let encoded = get_or_encode(key, || {
-            barcodes::rxing_adapter::encode_code39(
-                orientation,
-                check_digit,
-                ratio,
-                interpretation_line,
-                interpretation_line_above,
-                data,
-            )
-        })?;
+    fn draw_barcode(&mut self, draw: &BarcodeDraw<'_>) -> ZplResult<()> {
+        let (x, y, orientation, bar_h, mw, cell_w, cell_h) = match &draw.spec {
+            BarcodeSpec::Code128(cfg) => {
+                Self::validate_barcode_input(cfg.height, cfg.module_width, draw.data)?;
+                let mw = cfg.module_width.max(1);
+                (
+                    draw.x,
+                    draw.y,
+                    cfg.orientation,
+                    cfg.height,
+                    mw,
+                    mw,
+                    cfg.height.max(1),
+                )
+            }
+            BarcodeSpec::Code39(cfg) => {
+                Self::validate_barcode_input(cfg.height, cfg.module_width, draw.data)?;
+                let mw = cfg.module_width.max(1);
+                (
+                    draw.x,
+                    draw.y,
+                    cfg.orientation,
+                    cfg.height,
+                    mw,
+                    mw,
+                    cfg.height.max(1),
+                )
+            }
+            BarcodeSpec::Barcode1D(cfg) => {
+                Self::validate_barcode_input(cfg.height, cfg.module_width, draw.data)?;
+                let mw = cfg.module_width.max(1);
+                (
+                    draw.x,
+                    draw.y,
+                    cfg.orientation,
+                    cfg.height,
+                    mw,
+                    mw,
+                    cfg.height.max(1),
+                )
+            }
+            BarcodeSpec::QrCode(cfg) => {
+                let mag = max(cfg.magnification, 1);
+                Self::validate_barcode_input(mag, mag, draw.data)?;
+                let y = draw.y.checked_add(QR_ORIGIN_Y_OFFSET).ok_or_else(|| {
+                    ZplError::BackendError("QR origin coordinates overflow".into())
+                })?;
+                (draw.x, y, cfg.orientation, mag, mag, mag, mag)
+            }
+            BarcodeSpec::DataMatrix(cfg) => {
+                let m = max(cfg.module_size, 1);
+                Self::validate_barcode_input(m, m, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, m, m, m, m)
+            }
+            BarcodeSpec::Pdf417(cfg) => {
+                let cw = max(cfg.module_width, 1);
+                let ch = max(cfg.row_height, 1);
+                Self::validate_barcode_input(ch, cw, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, ch, cw, cw, ch)
+            }
+            BarcodeSpec::MicroPdf417(cfg) => {
+                let ch = max(cfg.height, 1);
+                let cw = 2u32;
+                Self::validate_barcode_input(ch, cw, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, ch, cw, cw, ch)
+            }
+            BarcodeSpec::Aztec(cfg) => {
+                let m = max(cfg.magnification, 1);
+                Self::validate_barcode_input(m, m, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, m, m, m, m)
+            }
+            BarcodeSpec::Gs1DataBar(cfg) => {
+                let mag = cfg.magnification.max(1);
+                let bh = cfg.height.max(1);
+                Self::validate_barcode_input(bh, mag, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, bh, mag, mag, mag)
+            }
+            BarcodeSpec::Codablock(cfg) => {
+                let mw = cfg.module_width.max(1);
+                let rh = cfg.row_height.max(1);
+                Self::validate_barcode_input(rh, mw, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, rh, mw, mw, rh)
+            }
+            BarcodeSpec::Code49(cfg) => {
+                let mw = cfg.module_width.max(1);
+                let rh = cfg.row_height.max(1);
+                Self::validate_barcode_input(rh, mw, draw.data)?;
+                // bwipp emits Code 49 as a BitGrid with rowheight=8 and sepheight=1
+                // already baked into grid rows; scale uniformly by module_width.
+                (draw.x, draw.y, cfg.orientation, mw, mw, mw, mw)
+            }
+            BarcodeSpec::MaxiCode(_) => {
+                Self::validate_barcode_input(1, 1, draw.data)?;
+                (draw.x, draw.y, 'N', 1, 1, 1, 1)
+            }
+            BarcodeSpec::Tlc39(cfg) => {
+                let unit = cfg.mpdf_width.max(1);
+                let ch = cfg.mpdf_row_height.max(1);
+                Self::validate_barcode_input(cfg.c39_height.max(ch), unit, draw.data)?;
+                (draw.x, draw.y, cfg.orientation, ch, unit, unit, ch)
+            }
+        };
+        let encoded = barcodes::encode_cached(draw)?;
         self.render_encoded_barcode(
             x,
             y,
             orientation,
-            height,
+            bar_h,
             mw,
-            mw,
-            height.max(1),
+            cell_w,
+            cell_h,
             &encoded,
-            reverse_print,
+            draw.reverse_print,
         )
     }
 
-    fn draw_barcode_1d(
-        &mut self,
-        kind: Barcode1DKind,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        module_width: u32,
-        ratio: f32,
-        check_digit: char,
-        interpretation_line: char,
-        interpretation_line_above: char,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.draw_barcode_1d_with_config(
-            x,
-            y,
-            Barcode1DConfig {
-                kind,
-                orientation,
-                height,
-                module_width,
-                ratio,
-                check_digit,
-                print_check_digit: 'Y',
-                interpretation_line,
-                interpretation_line_above,
-                start_char: 'A',
-                stop_char: 'B',
-            },
-            data,
-            reverse_print,
-        )
-    }
-
-    fn draw_barcode_1d_with_config(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: Barcode1DConfig,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        Self::validate_barcode_input(cfg.height, cfg.module_width, data)?;
-        let mw = cfg.module_width.max(1);
-        let mut h = ParamsHash::new();
-        h.write_bytes(&[barcode_1d_kind_tag(cfg.kind)]);
-        h.write_char(cfg.orientation);
-        h.write_f32(cfg.ratio);
-        h.write_char(cfg.check_digit);
-        h.write_char(cfg.print_check_digit);
-        h.write_char(cfg.interpretation_line);
-        h.write_char(cfg.interpretation_line_above);
-        h.write_char(cfg.start_char);
-        h.write_char(cfg.stop_char);
-        let key = CacheKey::new(CACHE_BARCODE_1D, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_barcode_1d(&cfg, data))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            cfg.height,
-            mw,
-            mw,
-            cfg.height.max(1),
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_gs1_databar(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: Gs1DataBarConfig,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let mag = cfg.magnification.max(1);
-        let bh = cfg.height.max(1);
-        Self::validate_barcode_input(bh, mag, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(cfg.symbology_type);
-        h.write_u32(cfg.separator_height);
-        h.write_u32(cfg.segment_width);
-        let key = CacheKey::new(CACHE_GS1_DATABAR, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_gs1_databar(&cfg, data))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            bh,
-            mag,
-            mag,
-            mag,
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_codablock(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: CodablockConfig,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let mw = cfg.module_width.max(1);
-        let rh = cfg.row_height.max(1);
-        Self::validate_barcode_input(rh, mw, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(rh);
-        h.write_u32(mw);
-        h.write_char(cfg.security);
-        h.write_opt_u32(cfg.columns);
-        h.write_opt_u32(cfg.rows);
-        h.write_char(cfg.mode);
-        let key = CacheKey::new(CACHE_CODABLOCK, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_codablock(&cfg, data))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            rh,
-            mw,
-            mw,
-            rh,
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_code49(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: Code49Config,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let mw = cfg.module_width.max(1);
-        let rh = cfg.row_height.max(1);
-        Self::validate_barcode_input(rh, mw, data)?;
-        let mut h = ParamsHash::new();
-        h.write_char(cfg.orientation);
-        h.write_char(cfg.interpretation_line);
-        h.write_char(cfg.mode);
-        let key = CacheKey::new(CACHE_CODE49, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_code49(&cfg, data))?;
-        // bwipp emits Code 49 as a BitGrid with rowheight=8 and sepheight=1
-        // already baked into grid rows; scale uniformly by module_width.
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            mw,
-            mw,
-            mw,
-            mw,
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_maxicode(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: MaxiCodeConfig,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        Self::validate_barcode_input(1, 1, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(cfg.mode);
-        h.write_u32(cfg.symbol_number);
-        h.write_u32(cfg.total_symbols);
-        let key = CacheKey::new(CACHE_MAXICODE, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_maxicode(&cfg, data))?;
-        self.render_encoded_barcode(x, y, 'N', 1, 1, 1, 1, &encoded, reverse_print)
-    }
-
-    fn draw_tlc39(
-        &mut self,
-        x: u32,
-        y: u32,
-        cfg: Tlc39Config,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let unit = cfg.mpdf_width.max(1);
-        let ch = cfg.mpdf_row_height.max(1);
-        Self::validate_barcode_input(cfg.c39_height.max(ch), unit, data)?;
-        let mut h = ParamsHash::new();
-        h.write_u32(cfg.c39_width);
-        h.write_f32(cfg.c39_ratio);
-        h.write_u32(cfg.c39_height);
-        h.write_u32(cfg.mpdf_width);
-        h.write_u32(cfg.mpdf_row_height);
-        let key = CacheKey::new(CACHE_TLC39, h.finish(), data);
-        let encoded = get_or_encode(key, || barcodes::encode_tlc39(&cfg, data))?;
-        self.render_encoded_barcode(
-            x,
-            y,
-            cfg.orientation,
-            ch,
-            unit,
-            unit,
-            ch,
-            &encoded,
-            reverse_print,
-        )
-    }
-
-    fn draw_graphic_diagonal(
+    fn draw_diagonal(
         &mut self,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         thickness: u32,
-        color: char,
-        custom_color: Option<String>,
         diagonal_orientation: char,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
-        let Some(draw_rgb) = resolve_shape_rgb(color, custom_color.as_deref(), reverse_print)?
+        let reverse_print = style.reverse_print;
+        let Some(draw_rgb) = resolve_shape_rgb(style.color, style.custom_color, reverse_print)
         else {
             return Ok(());
         };
@@ -1326,11 +869,53 @@ mod tests {
     };
     use image::{GrayImage, RgbImage};
 
+    use crate::engine::{Barcode1DConfig, Barcode1DKind, Code128Config};
+
     fn new_canvas(w: u32, h: u32) -> PngBackend {
         let mut backend = PngBackend::new();
         backend.setup_page(w as f64, h as f64, 203.0);
         backend.setup_font_manager(FontManager::shared_default());
         backend
+    }
+
+    fn style(color: char, custom_color: Option<[u8; 3]>, reverse_print: bool) -> ShapeStyle {
+        ShapeStyle {
+            color,
+            custom_color,
+            reverse_print,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_c128(
+        b: &mut PngBackend,
+        x: u32,
+        y: u32,
+        orientation: char,
+        height: u32,
+        module_width: u32,
+        interpretation_line: char,
+        interpretation_line_above: char,
+        data: &str,
+        reverse_print: bool,
+    ) {
+        b.draw_barcode(&BarcodeDraw {
+            x,
+            y,
+            data,
+            reverse_print,
+            spec: BarcodeSpec::Code128(Code128Config {
+                orientation,
+                height,
+                module_width,
+                ratio: 3.0,
+                interpretation_line,
+                interpretation_line_above,
+                check_digit: 'N',
+                mode: 'N',
+            }),
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1344,15 +929,23 @@ mod tests {
     fn hollow_shapes_keep_interior_transparent() {
         let mut b = new_canvas(120, 120);
         // Paint a colored background block so opaque white clears would be caught.
-        b.draw_graphic_box(0, 0, 120, 120, 120, 'B', Some("FF0000".into()), 0, false)
-            .unwrap();
+        b.draw_box(
+            0,
+            0,
+            120,
+            120,
+            120,
+            0,
+            &style('B', Some([0xFF, 0x00, 0x00]), false),
+        )
+        .unwrap();
 
         // Hollow box, circle, and ellipse with black border.
-        b.draw_graphic_box(10, 10, 40, 40, 3, 'B', None, 0, false)
+        b.draw_box(10, 10, 40, 40, 3, 0, &ShapeStyle::default())
             .unwrap();
-        b.draw_graphic_circle(60, 10, 20, 3, 'B', None, false)
+        b.draw_circle(60, 10, 20, 3, &ShapeStyle::default())
             .unwrap();
-        b.draw_graphic_ellipse(10, 60, 61, 41, 3, 'B', None, false)
+        b.draw_ellipse(10, 60, 61, 41, 3, &ShapeStyle::default())
             .unwrap();
 
         assert_eq!(b.canvas.pixel_rgb(10, 10), [0, 0, 0]);
@@ -1365,7 +958,7 @@ mod tests {
     fn box_line_clamping_and_rounding_formula() {
         let mut b = new_canvas(100, 100);
         // Vertical line with width=0, thickness=5 should render 5px wide.
-        b.draw_graphic_box(10, 10, 0, 40, 5, 'B', None, 0, false)
+        b.draw_box(10, 10, 0, 40, 5, 0, &ShapeStyle::default())
             .unwrap();
         for dx in 0..5 {
             assert_eq!(b.canvas.pixel_rgb(10 + dx, 25), [0, 0, 0]);
@@ -1374,7 +967,7 @@ mod tests {
 
         // Rounding=8 on 40x40 square gives radius=20 (corners cut off).
         let mut r = new_canvas(60, 60);
-        r.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 8, false)
+        r.draw_box(10, 10, 40, 40, 40, 8, &ShapeStyle::default())
             .unwrap();
         assert_eq!(r.canvas.pixel_rgb(10, 10), [255, 255, 255]);
         assert_eq!(r.canvas.pixel_rgb(30, 10), [0, 0, 0]);
@@ -1383,66 +976,38 @@ mod tests {
     #[test]
     fn white_shapes_never_fill_interior_black() {
         let mut b = new_canvas(80, 80);
-        b.draw_graphic_box(0, 0, 80, 80, 80, 'B', Some("00FF00".into()), 0, false)
-            .unwrap();
-        b.draw_graphic_box(5, 5, 30, 30, 3, 'W', None, 0, false)
+        b.draw_box(
+            0,
+            0,
+            80,
+            80,
+            80,
+            0,
+            &style('B', Some([0x00, 0xFF, 0x00]), false),
+        )
+        .unwrap();
+        b.draw_box(5, 5, 30, 30, 3, 0, &style('W', None, false))
             .unwrap();
         assert_eq!(b.canvas.pixel_rgb(5, 5), [255, 255, 255]);
         assert_eq!(b.canvas.pixel_rgb(20, 20), [0, 255, 0]);
 
         // White + ^FR must not invert the interior black.
-        b.draw_graphic_box(40, 5, 30, 30, 3, 'W', None, 0, true)
+        b.draw_box(40, 5, 30, 30, 3, 0, &style('W', None, true))
             .unwrap();
         assert_eq!(b.canvas.pixel_rgb(55, 20), [0, 255, 0]);
-        b.draw_graphic_circle(5, 40, 15, 3, 'W', None, false)
+        b.draw_circle(5, 40, 15, 3, &style('W', None, false))
             .unwrap();
         assert_eq!(b.canvas.pixel_rgb(20, 55), [0, 255, 0]);
-        b.draw_graphic_ellipse(40, 40, 30, 20, 3, 'W', None, false)
+        b.draw_ellipse(40, 40, 30, 20, 3, &style('W', None, false))
             .unwrap();
         assert_eq!(b.canvas.pixel_rgb(55, 50), [0, 255, 0]);
     }
 
     #[test]
     fn postnet_rotated_short_bars_match_transform_1d_bar() {
-        // Height 40, short_h = round(40 * 0.4) = 16, top = 24.
-        // 'R' (90 deg CW): short bars sit at the LEFT edge (x = 0).
-        let mut br = new_canvas(100, 300);
-        br.draw_barcode_1d(
-            Barcode1DKind::Postnet,
-            10,
-            10,
-            'R',
-            40,
-            2,
-            2.0,
-            'N',
-            'N',
-            'N',
-            "12345",
-            false,
-        )
-        .unwrap();
-        // 'B' (270 deg CW): short bars sit at the RIGHT edge (x = top = 24).
-        let mut bb = new_canvas(100, 300);
-        bb.draw_barcode_1d(
-            Barcode1DKind::Postnet,
-            10,
-            10,
-            'B',
-            40,
-            2,
-            2.0,
-            'N',
-            'N',
-            'N',
-            "12345",
-            false,
-        )
-        .unwrap();
-
-        let cfg = Barcode1DConfig {
+        let postnet_cfg = |orientation| Barcode1DConfig {
             kind: Barcode1DKind::Postnet,
-            orientation: 'N',
+            orientation,
             height: 40,
             module_width: 2,
             ratio: 2.0,
@@ -1453,6 +1018,29 @@ mod tests {
             start_char: 'A',
             stop_char: 'B',
         };
+        // Height 40, short_h = round(40 * 0.4) = 16, top = 24.
+        // 'R' (90 deg CW): short bars sit at the LEFT edge (x = 0).
+        let mut br = new_canvas(100, 300);
+        br.draw_barcode(&BarcodeDraw {
+            x: 10,
+            y: 10,
+            data: "12345",
+            reverse_print: false,
+            spec: BarcodeSpec::Barcode1D(postnet_cfg('R')),
+        })
+        .unwrap();
+        // 'B' (270 deg CW): short bars sit at the RIGHT edge (x = top = 24).
+        let mut bb = new_canvas(100, 300);
+        bb.draw_barcode(&BarcodeDraw {
+            x: 10,
+            y: 10,
+            data: "12345",
+            reverse_print: false,
+            spec: BarcodeSpec::Barcode1D(postnet_cfg('B')),
+        })
+        .unwrap();
+
+        let cfg = postnet_cfg('N');
         let encoded = barcodes::encode_barcode_1d(&cfg, "12345").unwrap();
         let BarcodeGeometry::Postal {
             bars,
@@ -1603,7 +1191,7 @@ mod tests {
 
         // Reverse print XORs onto a solid black box -> ring pixels become white.
         let mut rev = new_canvas(260, 260);
-        rev.draw_graphic_box(0, 0, 260, 260, 260, 'B', None, 0, false)
+        rev.draw_box(0, 0, 260, 260, 260, 0, &ShapeStyle::default())
             .unwrap();
         rev.render_encoded_barcode(10, 10, 'N', 1, 1, 1, 1, &encoded, true)
             .unwrap();
@@ -1617,8 +1205,7 @@ mod tests {
     #[test]
     fn hri_above_anchors_at_y_and_shifts_bars_down() {
         let mut b = new_canvas(300, 150);
-        b.draw_code128(10, 20, 'N', 40, 2, 'Y', 'Y', 'N', 'N', "ABC", false)
-            .unwrap();
+        draw_c128(&mut b, 10, 20, 'N', 40, 2, 'Y', 'Y', "ABC", false);
         let (_, text_h, _, gap) = crate::engine::font::interpretation_metrics(2);
         // Nothing drawn above y=20 (never saturating_sub above ^FO).
         assert!(
@@ -1638,8 +1225,7 @@ mod tests {
     #[test]
     fn hri_rotates_with_barcode_orientation() {
         let mut b = new_canvas(200, 400);
-        b.draw_code128(40, 20, 'R', 50, 2, 'Y', 'N', 'N', 'N', "1234", false)
-            .unwrap();
+        draw_c128(&mut b, 40, 20, 'R', 50, 2, 'Y', 'N', "1234", false);
         let (_, text_h, _, gap) = crate::engine::font::interpretation_metrics(2);
         // Under 'R' (90 deg CW) with HRI below, Labelary anchors bars at ^FO.x [40, 90)
         // and places rotated HRI to the left [40 - gap - text_h, 40 - gap).
@@ -1659,8 +1245,7 @@ mod tests {
 
         // Near canvas left edge (x < text_h + gap), HRI clamps safely >= 0 without underflow.
         let mut edge = new_canvas(120, 400);
-        edge.draw_code128(8, 20, 'R', 50, 2, 'Y', 'N', 'N', 'N', "1234", false)
-            .unwrap();
+        draw_c128(&mut edge, 8, 20, 'R', 50, 2, 'Y', 'N', "1234", false);
         assert!(
             (8..58).any(|px| (20..380).any(|py| edge.canvas.pixel_rgb(px, py) == [0, 0, 0])),
             "expected edge-clamped 'R' bars still anchored at x=8"
@@ -1684,12 +1269,22 @@ mod tests {
     #[test]
     fn monochrome_label_stays_gray_and_emits_l8_png() {
         let mut b = new_canvas(160, 120);
-        b.draw_graphic_box(10, 10, 60, 40, 3, 'B', None, 0, false)
+        b.draw_box(10, 10, 60, 40, 3, 0, &ShapeStyle::default())
             .unwrap();
-        b.draw_text(15, 60, '0', Some(24), None, 'N', "MONO", false, None)
-            .unwrap();
+        b.draw_text(&TextDraw::new(
+            15,
+            60,
+            '0',
+            Some(24),
+            None,
+            'N',
+            "MONO",
+            false,
+            None,
+        ))
+        .unwrap();
         // Grayscale hex color should keep the canvas monochrome.
-        b.draw_text(
+        b.draw_text(&TextDraw::new(
             15,
             90,
             '0',
@@ -1698,12 +1293,12 @@ mod tests {
             'N',
             "GRAY",
             false,
-            Some("808080".into()),
-        )
+            Some([0x80, 0x80, 0x80]),
+        ))
         .unwrap();
         // Grayscale ^GIC image should also stay monochrome.
         let gray_logo = ImageBuffer::from_pixel(4, 4, Rgb([64, 64, 64]));
-        b.draw_graphic_image_custom(100, 10, 0, 0, &encode_png_b64(&gray_logo))
+        b.draw_custom_image(100, 10, 0, 0, &encode_png_b64(&gray_logo))
             .unwrap();
 
         assert!(matches!(b.canvas, Canvas::Gray(_)));
@@ -1720,7 +1315,7 @@ mod tests {
         let mut b_text = new_canvas(120, 80);
         assert!(matches!(b_text.canvas, Canvas::Gray(_)));
         b_text
-            .draw_text(
+            .draw_text(&TextDraw::new(
                 10,
                 10,
                 '0',
@@ -1729,8 +1324,8 @@ mod tests {
                 'N',
                 "RED",
                 false,
-                Some("#FF0000".into()),
-            )
+                Some([0xFF, 0x00, 0x00]),
+            ))
             .unwrap();
         assert!(matches!(b_text.canvas, Canvas::Rgb(_)));
         assert!(b_text.has_color);
@@ -1746,7 +1341,7 @@ mod tests {
         assert!(matches!(b_img.canvas, Canvas::Gray(_)));
         let color_logo = ImageBuffer::from_pixel(4, 4, Rgb([0, 128, 255]));
         b_img
-            .draw_graphic_image_custom(10, 10, 0, 0, &encode_png_b64(&color_logo))
+            .draw_custom_image(10, 10, 0, 0, &encode_png_b64(&color_logo))
             .unwrap();
         assert!(matches!(b_img.canvas, Canvas::Rgb(_)));
         assert_eq!(b_img.canvas.pixel_rgb(11, 11), [0, 128, 255]);
@@ -1764,12 +1359,21 @@ mod tests {
             let mut b = backend;
             b.setup_page(240.0, 160.0, 203.0);
             b.setup_font_manager(FontManager::shared_default());
-            b.draw_graphic_box(5, 5, 230, 150, 3, 'B', None, 0, false)
+            b.draw_box(5, 5, 230, 150, 3, 0, &ShapeStyle::default())
                 .unwrap();
-            b.draw_text(20, 20, '0', Some(32), None, 'N', "PRESET TEST", false, None)
-                .unwrap();
-            b.draw_code128(20, 70, 'N', 50, 2, 'Y', 'N', 'N', 'N', "12345678", false)
-                .unwrap();
+            b.draw_text(&TextDraw::new(
+                20,
+                20,
+                '0',
+                Some(32),
+                None,
+                'N',
+                "PRESET TEST",
+                false,
+                None,
+            ))
+            .unwrap();
+            draw_c128(&mut b, 20, 70, 'N', 50, 2, 'Y', 'N', "12345678", false);
             b.finalize().unwrap()
         };
 
@@ -1789,7 +1393,7 @@ mod tests {
     #[test]
     fn reset_reuses_gray_canvas_without_leftover_ink() {
         let mut b = new_canvas(120, 80);
-        b.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 0, false)
+        b.draw_box(10, 10, 40, 40, 40, 0, &ShapeStyle::default())
             .unwrap();
         let first_png = b.finalize().unwrap();
         let ptr_before = match &b.canvas {
@@ -1814,14 +1418,22 @@ mod tests {
         assert_eq!(b.canvas.pixel_rgb(20, 20), [255, 255, 255]);
 
         // Re-drawing the same label produces byte-identical PNG output.
-        b.draw_graphic_box(10, 10, 40, 40, 40, 'B', None, 0, false)
+        b.draw_box(10, 10, 40, 40, 40, 0, &ShapeStyle::default())
             .unwrap();
         let second_png = b.finalize().unwrap();
         assert_eq!(first_png, second_png);
 
         // After a color label, reset() drops back to Gray so the next monochrome label emits L8.
-        b.draw_graphic_box(0, 0, 10, 10, 10, 'B', Some("FF0000".into()), 0, false)
-            .unwrap();
+        b.draw_box(
+            0,
+            0,
+            10,
+            10,
+            10,
+            0,
+            &style('B', Some([0xFF, 0x00, 0x00]), false),
+        )
+        .unwrap();
         assert!(matches!(b.canvas, Canvas::Rgb(_)));
         b.reset();
         b.setup_page(120.0, 80.0, 203.0);

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 #[cfg(any(feature = "png", feature = "pdf"))]
 use zpl_forge::tools;
 use zpl_forge::{
-    Barcode1DKind, FontManager, Resolution, Unit, ZplEngine, ZplError, ZplForgeBackend, ZplResult,
-    to_official_zpl,
+    BarcodeDraw, BarcodeSpec, FontManager, Resolution, ShapeStyle, TextDraw, Unit, ZplEngine,
+    ZplError, ZplForgeBackend, ZplResult, to_official_zpl,
 };
 
 // ─── Recording Mock Backend ───────────────────────────────────────────────────
@@ -22,7 +22,7 @@ enum DrawCall {
         orientation: char,
         text: String,
         reverse_print: bool,
-        color: Option<String>,
+        color: Option<[u8; 3]>,
     },
     GraphicBox {
         x: u32,
@@ -108,43 +108,30 @@ impl ZplForgeBackend for SharedRecorder {
 
     fn setup_font_manager(&mut self, _: std::sync::Arc<FontManager>) {}
 
-    fn draw_text(
-        &mut self,
-        x: u32,
-        y: u32,
-        font: char,
-        height: Option<u32>,
-        width: Option<u32>,
-        orientation: char,
-        text: &str,
-        reverse_print: bool,
-        color: Option<String>,
-    ) -> ZplResult<()> {
+    fn draw_text(&mut self, draw: &TextDraw<'_>) -> ZplResult<()> {
         self.0.lock().unwrap().push(DrawCall::Text {
-            x,
-            y,
-            font,
-            height,
-            width,
-            orientation,
-            text: text.to_owned(),
-            reverse_print,
-            color,
+            x: draw.x,
+            y: draw.y,
+            font: draw.font,
+            height: draw.height,
+            width: draw.width,
+            orientation: draw.orientation,
+            text: draw.text.to_owned(),
+            reverse_print: draw.reverse_print,
+            color: draw.color,
         });
         Ok(())
     }
 
-    fn draw_graphic_box(
+    fn draw_box(
         &mut self,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         thickness: u32,
-        color: char,
-        _: Option<String>,
         rounding: u32,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
         self.0.lock().unwrap().push(DrawCall::GraphicBox {
             x,
@@ -152,44 +139,40 @@ impl ZplForgeBackend for SharedRecorder {
             width,
             height,
             thickness,
-            color,
+            color: style.color,
             rounding,
-            reverse_print,
+            reverse_print: style.reverse_print,
         });
         Ok(())
     }
 
-    fn draw_graphic_circle(
+    fn draw_circle(
         &mut self,
         x: u32,
         y: u32,
         radius: u32,
         thickness: u32,
-        color: char,
-        _: Option<String>,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
         self.0.lock().unwrap().push(DrawCall::GraphicCircle {
             x,
             y,
             radius,
             thickness,
-            color,
-            reverse_print,
+            color: style.color,
+            reverse_print: style.reverse_print,
         });
         Ok(())
     }
 
-    fn draw_graphic_ellipse(
+    fn draw_ellipse(
         &mut self,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         thickness: u32,
-        color: char,
-        _: Option<String>,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
         self.0.lock().unwrap().push(DrawCall::GraphicEllipse {
             x,
@@ -197,9 +180,22 @@ impl ZplForgeBackend for SharedRecorder {
             width,
             height,
             thickness,
-            color,
-            reverse_print,
+            color: style.color,
+            reverse_print: style.reverse_print,
         });
+        Ok(())
+    }
+
+    fn draw_diagonal(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: char,
+        _: &ShapeStyle,
+    ) -> ZplResult<()> {
         Ok(())
     }
 
@@ -223,181 +219,49 @@ impl ZplForgeBackend for SharedRecorder {
         Ok(())
     }
 
-    fn draw_graphic_image_custom(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: &str,
-    ) -> ZplResult<()> {
+    fn draw_custom_image(&mut self, _: u32, _: u32, _: u32, _: u32, _: &str) -> ZplResult<()> {
         Ok(())
     }
 
-    fn draw_code128(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        module_width: u32,
-        _: char,
-        _: char,
-        _: char,
-        _: char,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.0.lock().unwrap().push(DrawCall::Code128 {
-            x,
-            y,
-            orientation,
-            height,
-            module_width,
-            data: data.to_owned(),
-            reverse_print,
-        });
-        Ok(())
-    }
-
-    fn draw_qr_code(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: char,
-        _: u32,
-        _: u32,
-        _: char,
-        _: u32,
-        _: &str,
-        _: bool,
-    ) -> ZplResult<()> {
-        Ok(())
-    }
-
-    fn draw_barcode_1d(
-        &mut self,
-        _: Barcode1DKind,
-        _: u32,
-        _: u32,
-        _: char,
-        _: u32,
-        _: u32,
-        _: f32,
-        _: char,
-        _: char,
-        _: char,
-        _: &str,
-        _: bool,
-    ) -> ZplResult<()> {
-        Ok(())
-    }
-
-    fn draw_graphic_diagonal(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: char,
-        _: Option<String>,
-        _: char,
-        _: bool,
-    ) -> ZplResult<()> {
-        Ok(())
-    }
-
-    fn draw_datamatrix(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        module_size: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.0.lock().unwrap().push(DrawCall::DataMatrix {
-            x,
-            y,
-            orientation,
-            module_size,
-            data: data.to_owned(),
-            reverse_print,
-        });
-        Ok(())
-    }
-
-    fn draw_pdf417(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: char,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: &str,
-        _: bool,
-    ) -> ZplResult<()> {
-        Ok(())
-    }
-
-    fn draw_code39(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: char,
-        _: char,
-        _: u32,
-        _: u32,
-        _: f32,
-        _: char,
-        _: char,
-        _: &str,
-        _: bool,
-    ) -> ZplResult<()> {
-        Ok(())
-    }
-
-    fn draw_micropdf417(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        mode: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.0.lock().unwrap().push(DrawCall::MicroPdf417 {
-            x,
-            y,
-            orientation,
-            height,
-            mode,
-            data: data.to_owned(),
-            reverse_print,
-        });
-        Ok(())
-    }
-
-    fn draw_aztec_code(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        magnification: u32,
-        data: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        self.0.lock().unwrap().push(DrawCall::AztecCode {
-            x,
-            y,
-            orientation,
-            magnification,
-            data: data.to_owned(),
-            reverse_print,
-        });
+    fn draw_barcode(&mut self, draw: &BarcodeDraw<'_>) -> ZplResult<()> {
+        let mut calls = self.0.lock().unwrap();
+        match draw.spec {
+            BarcodeSpec::Code128(cfg) => calls.push(DrawCall::Code128 {
+                x: draw.x,
+                y: draw.y,
+                orientation: cfg.orientation,
+                height: cfg.height,
+                module_width: cfg.module_width,
+                data: draw.data.to_owned(),
+                reverse_print: draw.reverse_print,
+            }),
+            BarcodeSpec::DataMatrix(cfg) => calls.push(DrawCall::DataMatrix {
+                x: draw.x,
+                y: draw.y,
+                orientation: cfg.orientation,
+                module_size: cfg.module_size,
+                data: draw.data.to_owned(),
+                reverse_print: draw.reverse_print,
+            }),
+            BarcodeSpec::MicroPdf417(cfg) => calls.push(DrawCall::MicroPdf417 {
+                x: draw.x,
+                y: draw.y,
+                orientation: cfg.orientation,
+                height: cfg.height,
+                mode: cfg.mode,
+                data: draw.data.to_owned(),
+                reverse_print: draw.reverse_print,
+            }),
+            BarcodeSpec::Aztec(cfg) => calls.push(DrawCall::AztecCode {
+                x: draw.x,
+                y: draw.y,
+                orientation: cfg.orientation,
+                magnification: cfg.magnification,
+                data: draw.data.to_owned(),
+                reverse_print: draw.reverse_print,
+            }),
+            _ => {}
+        }
         Ok(())
     }
 

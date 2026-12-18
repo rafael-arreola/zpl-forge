@@ -73,8 +73,17 @@ mod limits;
 mod template;
 pub mod tools;
 
-pub use engine::*;
+pub use engine::{
+    AztecConfig, Barcode1DConfig, Barcode1DKind, BarcodeDraw, BarcodeSpec, CodablockConfig,
+    Code39Config, Code49Config, Code128Config, DataMatrixConfig, FontManager, Gs1DataBarConfig,
+    MaxiCodeConfig, MicroPdf417Config, Pdf417Config, QrCodeConfig, Resolution, ShapeStyle,
+    TextDraw, Tlc39Config, Unit, ZplEngine, ZplForgeBackend,
+};
 pub use error::{ZplError, ZplResult};
+#[cfg(feature = "pdf")]
+pub use forge::pdf_native::PdfNativeBackend;
+#[cfg(feature = "png")]
+pub use forge::png::PngBackend;
 pub use forge::zpl::{MonochromeMode, ZplDocument, ZplExportOptions};
 pub use template::{
     DiagnosticKind, DiagnosticSeverity, FnResolver, MissingVariablePolicy, VariableResolver,

@@ -1,5 +1,6 @@
 /// 1-D barcode symbologies that share the generic rendering pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Barcode1DKind {
     /// `^BE` — EAN-13 (retail).
     Ean13,

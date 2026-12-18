@@ -5,7 +5,7 @@ use imageproc::rect::Rect;
 
 use super::PngBackend;
 use super::canvas::{HEX_SQRT3_OVER_2, inside_pointy_hex};
-use crate::engine::ZplForgeBackend;
+use crate::engine::{TextDraw, ZplForgeBackend};
 use crate::forge::barcodes::{
     BarKind, BarcodeGeometry, BitGrid, EncodedBarcode, HexGrid, HriSpec, HriSplit, LinearBar,
     PostalBar, PostalBarHeight, StackedRow,
@@ -594,17 +594,17 @@ impl PngBackend {
         );
         let tx = rect.left().max(0) as u32;
         let ty = rect.top().max(0) as u32;
-        self.draw_text(
-            tx,
-            ty,
-            font_char,
-            Some(text_h),
-            Some(text_w),
+        self.draw_text(&TextDraw {
+            x: tx,
+            y: ty,
+            font: font_char,
+            height: Some(text_h),
+            width: Some(text_w),
             orientation,
             text,
             reverse_print,
-            None,
-        )
+            color: None,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

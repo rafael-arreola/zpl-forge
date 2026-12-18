@@ -7,6 +7,7 @@ use imageproc::drawing::draw_filled_rect_mut;
 use imageproc::rect::Rect;
 
 use crate::ZplResult;
+use crate::engine::ShapeStyle;
 use crate::forge::layout::{resolve_shape_rgb, validate_draw_bounds};
 
 /// `sqrt(3) / 2` for pointy-top hexagonal cell geometry (MaxiCode).
@@ -166,19 +167,19 @@ impl Canvas {
         width: u32,
         height: u32,
         thickness: u32,
-        color: char,
-        custom_color: Option<String>,
-        reverse_print: bool,
+        style: &ShapeStyle,
     ) -> ZplResult<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
         validate_draw_bounds(x, y, width, height)?;
-        let Some(draw_rgb) = resolve_shape_rgb(color, custom_color.as_deref(), reverse_print)?
+        let Some(draw_rgb) =
+            resolve_shape_rgb(style.color, style.custom_color, style.reverse_print)
         else {
             return Ok(());
         };
         let draw_color = Rgb(draw_rgb);
+        let reverse_print = style.reverse_print;
         if !reverse_print {
             self.ensure_color(draw_rgb);
         }

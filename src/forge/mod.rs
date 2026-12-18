@@ -4,7 +4,7 @@
 //! It translates the intermediate representation (`ZplInstruction`) into
 //! specific output formats like images or documents.
 
-pub mod barcodes;
+pub(crate) mod barcodes;
 #[cfg(any(feature = "png", feature = "pdf"))]
 pub(crate) mod layout;
 #[cfg(feature = "pdf")]
@@ -14,6 +14,7 @@ pub mod png;
 pub mod zpl;
 
 pub(crate) use crate::limits::parse_hex_color;
+
 #[cfg(any(feature = "png", feature = "pdf"))]
 pub(crate) use crate::limits::{
     MAX_RASTER_DIM as MAX_IMAGE_DIMENSION, bitmap_size, validate_raster_dimensions,

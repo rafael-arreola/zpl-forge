@@ -86,6 +86,7 @@ where
 
 /// Policy controlling how missing `{{var}}` placeholders are handled during rendering/export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum MissingVariablePolicy {
     /// Leave the original `{{var}}` placeholder verbatim (default).
     #[default]
@@ -104,7 +105,7 @@ pub enum MissingVariablePolicy {
 /// - `Truthy`: `variables.get(var)` is `Some(v)` and `!v.trim().is_empty()` (`^IFCvar,`).
 /// - `Falsy`: `variables.get(var)` is `None` or `v.trim().is_empty()` (`^IFC!var,`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IfPredicate {
+pub(crate) enum IfPredicate {
     /// Equality match (`var == expected`).
     Eq { var: String, expected: String },
     /// Inequality match (`var != expected`).
@@ -192,6 +193,7 @@ impl IfPredicate {
 
 /// Severity level for a [`ZplDiagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DiagnosticSeverity {
     /// Informational notice (e.g., custom extension command in use).
     Info,
@@ -201,6 +203,7 @@ pub enum DiagnosticSeverity {
 
 /// Classification of a [`ZplDiagnostic`] emitted by `ZplEngine::diagnostics`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DiagnosticKind {
     /// Command not natively recognized by the parser/engine.
     UnsupportedCommand,
@@ -212,6 +215,7 @@ pub enum DiagnosticKind {
 
 /// Non-fatal diagnostic emitted when inspecting a parsed ZPL label.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ZplDiagnostic {
     /// Diagnostic severity.
     pub severity: DiagnosticSeverity,
@@ -223,14 +227,14 @@ pub struct ZplDiagnostic {
 
 /// One pre-parsed segment of a template string containing `{{var}}` placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TemplatePart {
+pub(crate) enum TemplatePart {
     Literal(String),
     Var(String),
 }
 
 /// Pre-compiled template string with a zero-scan, zero-allocation fast path for static text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TemplateString {
+pub(crate) enum TemplateString {
     /// No `{{...}}` placeholders; backed by `Arc<str>` for cheap sharing.
     Static(Arc<str>),
     /// Pre-parsed sequence of literal and variable segments.
@@ -314,12 +318,14 @@ impl TemplateString {
     }
 
     /// Returns `true` when this template contains no `{{var}}` placeholders.
+    #[cfg(test)]
     #[inline]
     pub fn is_static(&self) -> bool {
         matches!(self, Self::Static(_))
     }
 
     /// Returns the raw text if this template is static.
+    #[cfg(test)]
     #[inline]
     pub fn as_static(&self) -> Option<&str> {
         match self {
