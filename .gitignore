@@ -8,13 +8,11 @@ __pycache__/
 .parity/
 output_comparisons/
 
-# Generated example outputs (keep only the PNG previews referenced in docs)
+# Generated example outputs (keep only the 5 lightweight PNG previews referenced in docs)
 examples/*.png
 examples/*.pdf
-!examples/test_01.png
-!examples/test_image_color2.png
-!examples/showcase_01_shipping.png
-!examples/showcase_02_barcodes.png
-!examples/showcase_03_graphics.png
-!examples/showcase_04_logic_and_fonts.png
-!examples/custom_fonts_output.png
+!examples/01_shipping_label.png
+!examples/02_barcodes_gallery.png
+!examples/03_templates_and_logic.png
+!examples/04_shapes_and_color.png
+!examples/05_custom_fonts_and_unicode.png

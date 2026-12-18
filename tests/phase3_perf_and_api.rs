@@ -42,91 +42,152 @@ fn png_color_type(png_bytes: &[u8]) -> u8 {
 }
 
 #[cfg(all(feature = "png", feature = "pdf"))]
-fn load_lato_font_manager() -> Arc<FontManager> {
-    let font_bytes = std::fs::read("examples/fonts/Lato.ttf")
-        .expect("examples/fonts/Lato.ttf must exist in workspace");
+fn load_embedded_custom_fonts() -> (Arc<FontManager>, usize, usize) {
+    let otf_bytes = include_bytes!("../src/assets/TeXGyreHerosCn-Bold.otf").to_vec();
+    let ttf_bytes = include_bytes!("../src/assets/IosevkaTermSlab-Regular.ttf").to_vec();
+    let otf_raw_len = otf_bytes.len();
+    let ttf_raw_len = ttf_bytes.len();
+
+    let mut fm = FontManager::default();
+    fm.register_font_bytes("EmbeddedOTF", otf_bytes, 'K', 'K')
+        .expect("TeXGyreHerosCn-Bold.otf should register cleanly");
+    fm.register_font_bytes("EmbeddedTTF", ttf_bytes, 'M', 'M')
+        .expect("IosevkaTermSlab-Regular.ttf should register cleanly");
+    (Arc::new(fm), otf_raw_len, ttf_raw_len)
+}
+
+#[cfg(all(feature = "png", feature = "pdf"))]
+fn try_load_lato_font_manager() -> Option<(Arc<FontManager>, usize)> {
+    let path = std::path::Path::new("examples/fonts/Lato.ttf");
+    if !path.exists() {
+        return None;
+    }
+    let font_bytes = std::fs::read(path).expect("examples/fonts/Lato.ttf should be readable");
+    let raw_len = font_bytes.len();
     assert!(
-        font_bytes.len() > 600_000,
-        "expected full Lato.ttf (~656 KB), got {} bytes",
-        font_bytes.len()
+        raw_len > 600_000,
+        "expected full Lato.ttf (~656 KB), got {raw_len} bytes"
     );
     let mut fm = FontManager::default();
     fm.register_font_bytes("Lato", font_bytes, 'L', 'L')
         .expect("Lato.ttf should register cleanly");
-    Arc::new(fm)
+    Some((Arc::new(fm), raw_len))
 }
 
 #[cfg(all(feature = "png", feature = "pdf"))]
 #[test]
 fn custom_font_lato_renders_png_and_subsets_pdf_under_25kb() {
-    let raw_size = std::fs::metadata("examples/fonts/Lato.ttf")
-        .expect("Lato.ttf metadata")
-        .len();
-    let fm = load_lato_font_manager();
-
-    let zpl = "^XA^FO40,40^ALN,48,48^FDShipping Label #42^FS^XZ";
-    let mut engine = ZplEngine::new(
-        zpl,
-        Unit::Inches(4.0),
-        Unit::Inches(2.0),
-        Resolution::Dpi203,
-    )
-    .unwrap();
-    engine.set_fonts(fm);
-
-    let png = engine.render(PngBackend::new(), &HashMap::new()).unwrap();
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert_eq!(
-        png_color_type(&png),
-        0,
-        "monochrome Lato label should be L8"
-    );
-
-    let pdf = engine
-        .render(PdfNativeBackend::new(), &HashMap::new())
+    let (embedded_fm, otf_raw_size, ttf_raw_size) = load_embedded_custom_fonts();
+    for (font_id, raw_size, label) in [
+        ('K', otf_raw_size, "embedded OTF"),
+        ('M', ttf_raw_size, "embedded TTF"),
+    ] {
+        let zpl = format!("^XA^FO40,40^A{font_id}N,48,48^FDShipping Label #42^FS^XZ");
+        let mut engine = ZplEngine::new(
+            &zpl,
+            Unit::Inches(4.0),
+            Unit::Inches(2.0),
+            Resolution::Dpi203,
+        )
         .unwrap();
-    assert!(pdf.starts_with(b"%PDF-"));
-    assert!(
-        pdf.len() < 25_000,
-        "subsetted PDF ({} B) must be < 25 KB (raw Lato.ttf = {} B)",
-        pdf.len(),
-        raw_size
-    );
+        engine.set_fonts(Arc::clone(&embedded_fm));
+
+        let png = engine.render(PngBackend::new(), &HashMap::new()).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            png_color_type(&png),
+            0,
+            "monochrome {label} label should be L8"
+        );
+
+        let pdf = engine
+            .render(PdfNativeBackend::new(), &HashMap::new())
+            .unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(
+            pdf.len() < 15_000,
+            "subsetted PDF ({} B) must be < 15 KB (raw {label} = {} B)",
+            pdf.len(),
+            raw_size
+        );
+    }
+
+    if let Some((lato_fm, raw_size)) = try_load_lato_font_manager() {
+        let zpl = "^XA^FO40,40^ALN,48,48^FDShipping Label #42^FS^XZ";
+        let mut engine = ZplEngine::new(
+            zpl,
+            Unit::Inches(4.0),
+            Unit::Inches(2.0),
+            Resolution::Dpi203,
+        )
+        .unwrap();
+        engine.set_fonts(lato_fm);
+
+        let png = engine.render(PngBackend::new(), &HashMap::new()).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            png_color_type(&png),
+            0,
+            "monochrome Lato label should be L8"
+        );
+
+        let pdf = engine
+            .render(PdfNativeBackend::new(), &HashMap::new())
+            .unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(
+            pdf.len() < 25_000,
+            "subsetted PDF ({} B) must be < 25 KB (raw Lato.ttf = {} B)",
+            pdf.len(),
+            raw_size
+        );
+    }
 }
 
 #[cfg(all(feature = "png", feature = "pdf"))]
 #[test]
 fn non_winansi_unicode_renders_in_pdf_and_png() {
-    let fm = load_lato_font_manager();
-    let zpl = "^XA^CI28^FO30,30^ALN,42,42^FD€ Ł Ω Ñ^FS^XZ";
-    let mut engine = ZplEngine::new(
-        zpl,
-        Unit::Inches(4.0),
-        Unit::Inches(1.5),
-        Resolution::Dpi203,
-    )
-    .unwrap();
-    engine.set_fonts(fm);
+    let assert_unicode = |fm: Arc<FontManager>, font_id: char, label: &str| {
+        let zpl = format!("^XA^CI28^FO30,30^A{font_id}N,42,42^FD€ Ł Ω Ñ^FS^XZ");
+        let mut engine = ZplEngine::new(
+            &zpl,
+            Unit::Inches(4.0),
+            Unit::Inches(1.5),
+            Resolution::Dpi203,
+        )
+        .unwrap();
+        engine.set_fonts(fm);
 
-    let pdf = engine
-        .render_resolved(PdfNativeBackend::new(), &())
-        .expect("Unicode € Ł Ω Ñ must render to PDF without FontError");
-    assert!(pdf.starts_with(b"%PDF-"));
-    let doc = lopdf::Document::load_mem(&pdf).expect("PDF parses");
-    let has_tounicode = doc
-        .objects
-        .values()
-        .any(|o| o.as_dict().is_ok_and(|d| d.has(b"ToUnicode")));
-    assert!(has_tounicode, "Unicode PDF should emit /ToUnicode CMap");
+        let pdf = engine
+            .render_resolved(PdfNativeBackend::new(), &())
+            .expect("Unicode € Ł Ω Ñ must render to PDF without FontError");
+        assert!(pdf.starts_with(b"%PDF-"));
+        let doc = lopdf::Document::load_mem(&pdf).expect("PDF parses");
+        let has_tounicode = doc
+            .objects
+            .values()
+            .any(|o| o.as_dict().is_ok_and(|d| d.has(b"ToUnicode")));
+        assert!(
+            has_tounicode,
+            "{label} Unicode PDF should emit /ToUnicode CMap"
+        );
 
-    let png = engine
-        .render_resolved(PngBackend::new(), &())
-        .expect("Unicode € Ł Ω Ñ must render to PNG");
-    let img = image::load_from_memory(&png).unwrap().to_luma8();
-    assert!(
-        img.as_raw().iter().any(|&p| p < 200),
-        "PNG should contain visible ink for Unicode text"
-    );
+        let png = engine
+            .render_resolved(PngBackend::new(), &())
+            .expect("Unicode € Ł Ω Ñ must render to PNG");
+        let img = image::load_from_memory(&png).unwrap().to_luma8();
+        assert!(
+            img.as_raw().iter().any(|&p| p < 200),
+            "{label} PNG should contain visible ink for Unicode text"
+        );
+    };
+
+    let (embedded_fm, _, _) = load_embedded_custom_fonts();
+    assert_unicode(embedded_fm, 'K', "embedded OTF");
+
+    if let Some((lato_fm, _)) = try_load_lato_font_manager() {
+        assert_unicode(lato_fm, 'L', "Lato");
+    }
 }
 
 #[cfg(feature = "pdf")]

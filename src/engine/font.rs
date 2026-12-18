@@ -620,37 +620,6 @@ impl FontManager {
         w.ceil() as u32
     }
 
-    /// Registers a new font and maps it to a range of ZPL identifiers.
-    ///
-    /// Custom fonts must be in TrueType (`.ttf`) or OpenType (`.otf`) format.
-    /// Once registered, the font can be used in ZPL commands like `^A` or `^CF`
-    /// by referencing the assigned identifiers.
-    ///
-    /// # Arguments
-    /// * `name` - An internal name for the font.
-    /// * `bytes` - The raw TrueType/OpenType font data.
-    /// * `from` - The starting ZPL identifier in the range (A-Z, 0-9).
-    /// * `to` - The ending ZPL identifier in the range (A-Z, 0-9).
-    ///
-    /// # Errors
-    /// Returns an error if the font data is invalid.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use zpl_forge::FontManager;
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut font_manager = FontManager::default();
-    ///
-    /// // Load your font file bytes
-    /// // let font_bytes = std::fs::read("fonts/IosevkaTermSlab-Regular.ttf")?;
-    ///
-    /// // Register it for a range of ZPL identifiers (e.g., from 'A' to 'Z')
-    /// // font_manager.register_font("Iosevka Term Slab", &font_bytes, 'A', 'Z')?;
-    /// # Ok(())
-    /// # }
-    /// ```
     /// Registers a `'static` embedded font without copying its bytes onto the heap.
     fn register_static_font(
         &mut self,
@@ -702,6 +671,37 @@ impl FontManager {
         self.register_font_bytes(name, bytes, from, to)
     }
 
+    /// Registers a new font and maps it to a range of ZPL identifiers.
+    ///
+    /// Custom fonts must be in TrueType (`.ttf`) or OpenType (`.otf`) format.
+    /// Once registered, the font can be used in ZPL commands like `^A` or `^CF`
+    /// by referencing the assigned identifiers.
+    ///
+    /// # Arguments
+    /// * `name` - An internal name for the font.
+    /// * `bytes` - The raw TrueType/OpenType font data.
+    /// * `from` - The starting ZPL identifier in the range (A-Z, 0-9).
+    /// * `to` - The ending ZPL identifier in the range (A-Z, 0-9).
+    ///
+    /// # Errors
+    /// Returns an error if the font data is invalid.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use zpl_forge::FontManager;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut font_manager = FontManager::default();
+    ///
+    /// // Load your font file bytes
+    /// // let font_bytes = std::fs::read("fonts/IosevkaTermSlab-Regular.ttf")?;
+    ///
+    /// // Register it for a range of ZPL identifiers (e.g., from 'A' to 'Z')
+    /// // font_manager.register_font("Iosevka Term Slab", &font_bytes, 'A', 'Z')?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn register_font(
         &mut self,
         name: &str,

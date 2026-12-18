@@ -11,11 +11,16 @@ categories = ["parsing", "rendering"]
 readme = "README.md"
 authors = ["Rafael Arreola <rafael-arreola@outlook.com>"]
 exclude = [
+    "AGENTS.md",
+    ".gitignore",
+    ".github/*",
+    ".parity/*",
+    "output_comparisons/*",
     "examples/*",
     "tests/*",
     "tools/*",
-    "docs/*",
-    ".github/*",
+    "__pycache__/*",
+    "*.pyc",
     "*.png",
     "*.pdf",
 ]
@@ -87,3 +92,39 @@ strip = true
 opt-level = 3
 debug = true
 incremental = true
+
+[[example]]
+name = "01_shipping_label"
+required-features = ["png", "pdf"]
+
+[[example]]
+name = "02_barcodes_gallery"
+required-features = ["png", "pdf", "extended-barcodes"]
+
+[[example]]
+name = "03_templates_and_logic"
+required-features = ["png", "pdf"]
+
+[[example]]
+name = "04_shapes_and_color"
+required-features = ["png", "pdf"]
+
+[[example]]
+name = "05_custom_fonts_and_unicode"
+required-features = ["png", "pdf"]
+
+[[example]]
+name = "06_batch_multipage_pdf"
+required-features = ["pdf"]
+
+[[example]]
+name = "parity_render"
+required-features = ["png"]
+
+[[example]]
+name = "probe_qr"
+required-features = ["png"]
+
+[[example]]
+name = "probe_aztec"
+required-features = ["png"]

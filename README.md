@@ -2,36 +2,37 @@
 
 A fast, memory-safe, pure-Rust ZPL (Zebra Programming Language) parser, transpiler, and renderer. It converts ZPL II code into adaptive PNG images, native subsetted vector PDFs with full Unicode support, or normalized official ZPL II output.
 
-[![Crates.io](https://img.shields.io/crates/v/zpl_forge.svg)](https://crates.io/crates/zpl_forge)
+[![Crates.io](https://img.shields.io/crates/v/zpl-forge.svg)](https://crates.io/crates/zpl-forge)
 [![Docs.rs](https://docs.rs/zpl-forge/badge.svg)](https://docs.rs/zpl-forge)
 
 ## The Purpose
 
-ZPL-Forge replaces brittle manual PDF layout code for **shipping labels, delivery receipts, warehouse tags, and tickets**. Write a ZPL template once (with optional `{{variables}}` and `^IFC` conditions), inspect or transform it programmatically with `ZplDocument`, and render automatically to PNG, vector PDF, or clean ZPL II.
+ZPL-Forge replaces brittle manual PDF layout code for **shipping labels, delivery receipts, warehouse tags, and tickets**. Write a ZPL template once (with optional `{{variables}}` and `^IFC` conditions), inspect or transform it programmatically with `ZplDocument`, and render to PNG, vector PDF, or clean ZPL II.
 
 ## The Results
 
-|                                Standard Complex Label                                 |                                  Custom Image Extensions                                   |
-| :-----------------------------------------------------------------------------------: | :----------------------------------------------------------------------------------------: |
-| <img src="examples/test_01.png" width="300" alt="Standard Complex Label" /> | <img src="examples/test_image_color2.png" width="300" alt="Custom Image Extensions" /> |
+|                              Shipping Label (`01_shipping_label.rs`)                               |                            Shapes, Reversals & Color (`04_shapes_and_color.rs`)                            |
+| :---------------------------------------------------------------------------------------------------: | :----------------------------------------------------------------------------------------------------------: |
+| <img src="https://raw.githubusercontent.com/rafael-arreola/zpl-forge/main/examples/01_shipping_label.png" width="300" alt="Shipping Label" /> | <img src="https://raw.githubusercontent.com/rafael-arreola/zpl-forge/main/examples/04_shapes_and_color.png" width="300" alt="Shapes, Reversals and Color Extensions" /> |
 
-See [**Visual Documentation (`examples/EXAMPLES.md`)**](examples/EXAMPLES.md) for runnable examples and showcase previews.
+See [**Visual Documentation (`examples/EXAMPLES.md`)**](https://github.com/rafael-arreola/zpl-forge/blob/main/examples/EXAMPLES.md) for all six standalone, self-contained examples (`01_shipping_label.rs` through `06_batch_multipage_pdf.rs`) and their rendered previews.
 
 ## Performance & Memory Efficiency
 
-> **Benchmark Environment:** Measured locally on a **Mac Studio (Apple M1 Max, macOS)** in release mode (`cargo run --release --example zpl_showcase`).
+> **Benchmark Environment:** Measured locally on a **Mac Studio (Apple M1 Max, macOS)** in release mode (`cargo run --release --example <name>`).
 
-- **Single-Label Render Times (release mode, embedded fonts cached via `OnceLock<Arc<FontManager>>`):**
-  - **Standard Shipping Label (`showcase_01_shipping`):** PNG **4.45 ms** | Native PDF **0.51 ms**
-  - **Complex Label (`test_01`):** PNG **7.30 ms** | Native PDF **1.50 ms**
-  - **28-Symbology Barcode Gallery (`showcase_02_barcodes`):** PNG **19.54 ms** | Native PDF **1.51 ms**
-  - **Logic & Custom Fonts (`showcase_04_logic_and_fonts`):** PNG **8.20 ms** | Native PDF **0.61 ms**
-- **Massive Bulk Batching:**
-  - **1,000-Page Vector PDF (`showcase_05_multi_page.pdf`):** **186.63 ms** total (**0.187 ms/page**, **1.95 MB**, >5,300 pages/sec) with automatic `ImageXObject` deduplication.
+- **Single-Label Render Times (embedded fonts cached via `OnceLock<Arc<FontManager>>`):**
+  - **Shipping Label (`01_shipping_label`):** PNG **16.37 ms** (`70 KB`) | Native PDF **1.37 ms** (`16 KB`)
+  - **19-Symbology Barcode Gallery (`02_barcodes_gallery`):** PNG **20.57 ms** (`71 KB`) | Native PDF **3.42 ms** (`30 KB`)
+  - **Templates & Logic (`03_templates_and_logic`):** Fast PNG **2.61 ms** (`73 KB`) | Native PDF **1.03 ms** (`11 KB`)
+  - **Shapes & Color (`04_shapes_and_color`):** PNG **21.32 ms** (`97 KB`) | Native PDF **1.41 ms** (`15 KB`)
+  - **Fonts & Unicode (`05_custom_fonts_and_unicode`):** PNG **19.06 ms** (`96 KB`) | Native PDF **1.98 ms** (`33 KB` with subsetted `Lato.ttf`)
+- **Massive Bulk Batching (`06_batch_multipage_pdf`):**
+  - **1,000-Page Vector PDF (`render_pages` + shared `^GF` icon):** **447.05 ms** total (**0.447 ms/page**, **2,237 pages/sec**, **2.54 MB**) with `ImageXObject` deduplication.
 - **PDF Font Subsetting (Type0 / CIDFont Identity-H via `subsetter`):**
   - Embedded `TeXGyreHerosCn-Bold.otf` (133 KB raw / 63 KB zlib) → **2.7 KB** total PDF (**-97.9%**)
   - Custom `Lato.ttf` (657 KB raw / 337 KB zlib) → **6.4 KB** total PDF (**-99.0%**)
-- **Adaptive Monochrome PNG Canvas:** Starts as 1 byte/pixel `GrayImage` (`L8`, **66% less RAM** than RGB) and lazily promotes to `RgbImage` only when non-grayscale colors are drawn. Use `PngBackend::fast()` for ultra-low-latency previews (~**1.27 ms**).
+- **Adaptive Monochrome PNG Canvas:** Starts as 1 byte/pixel `GrayImage` (`L8`, **66% less RAM** than RGB) and lazily promotes to `RgbImage` only when non-grayscale colors are drawn. Use `PngBackend::new().fast()` for ultra-low-latency previews (~**1.27 ms**).
 - **Reusable Buffers:** Pass `&mut backend` to `ZplEngine::render_with` to reuse canvas and PDF buffers across high-throughput worker loops without reallocating per label.
 
 ## Installation
@@ -48,7 +49,7 @@ zpl-forge = "0.3.2"
 | Feature             | Default | Enables                                                                                                           |
 | :------------------ | :-----: | :---------------------------------------------------------------------------------------------------------------- |
 | `png`               |   ✅    | `PngBackend` adaptive raster output (`image`, `imageproc`, `rxing`, `base64`)                                     |
-| `pdf`               |   ✅    | `PdfNativeBackend` vector output with Type0 font subsetting (`lopdf`, `subsetter`, `flate2`, `rxing`, `base64`)   |
+| `pdf`               |   ✅    | `PdfNativeBackend` vector output with Type0 font subsetting (`lopdf`, `subsetter`, `flate2`, `image`, `rxing`, `base64`) |
 | `extended-barcodes` |   ✅    | Pure-Rust `bwipp-rs` encoders for `^BD`, `^BR`, `^BF`, `^BB`, `^B4`, `^BT`, and ISO-exact `^BQ`/`^B7` defaults    |
 | `tracing`           |   ❌    | Internal debug logging via the `tracing` crate                                                                    |
 
@@ -81,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 2. Render to Native Vector PDF
 
-Outputs selectable, searchable vector PDFs with full Unicode support, kerning (`TJ`), automatic font subsetting, and `ImageXObject` deduplication.
+Outputs selectable, searchable vector PDFs with full Unicode support, kerning (`TJ`), font subsetting, and `ImageXObject` deduplication.
 
 ```rust
 use std::collections::HashMap;
@@ -161,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Multi-Page PDF Batching (`render_pages`)
 
-Concatenate multiple `^XA...^XZ` blocks in one input or parse a single template once and call `render_pages` with a slice of variable resolvers. Static `^GF` and `^GIC` images are automatically deduplicated into shared PDF `ImageXObject`s. (`PngBackend::new_page` returns an explicit error on multi-page calls instead of silently overdrawing.)
+Concatenate multiple `^XA...^XZ` blocks in one input or parse a single template once and call `render_pages` with a slice of variable resolvers. Static `^GF` and `^GIC` images are deduplicated into shared PDF `ImageXObject`s. (`PngBackend::new_page` returns an explicit error on multi-page calls instead of silently overdrawing.)
 
 ## Custom Fonts
 
@@ -174,12 +175,12 @@ ZPL-Forge ships with four freely distributable, zero-system-dependency fonts in 
 | **OCR-B**             | `E`             | Machine-readable standard (Zebra `E`)                           | Free (Schwarz)    |
 | **OCR-A**             | `H`             | Industrial OCR standard (Zebra `H`)                             | BSD-3-Clause      |
 
-Register custom static TrueType (`.ttf`) or OpenType (`.otf`) fonts via `FontManager::register_font_bytes`, `register_font_file`, or `register_font`, then attach `Arc<FontManager>` with `engine.set_fonts(...)`. Custom fonts are automatically subsetted into PDFs (`CIDFontType2` for TrueType, `CIDFontType0C` for CFF/OTF) with full Unicode `/ToUnicode` CMaps.
+Register custom static TrueType (`.ttf`) or OpenType (`.otf`) fonts via `FontManager::register_font_bytes`, `register_font_file`, or `register_font`, then attach `Arc<FontManager>` with `engine.set_fonts(...)`. Custom fonts are subsetted into PDFs (`CIDFontType2` for TrueType, `CIDFontType0C` for CFF/OTF) with full Unicode `/ToUnicode` CMaps.
 
 - **Bitmap vs scalable identifiers:** `A`–`H` emulate Zebra's dot-matrix bitmap magnification (font `B` is uppercase-only), `P`–`V` use proportional condensed sans sizing, and `0`–`9` / `I`–`O` / `W`–`Z` are fully scalable. Register brand fonts on scalable identifiers (`0`–`9`, `I`–`O`, `W`–`Z`).
 - **Variable fonts:** export static instances per weight (e.g., via `fonttools varLib.instancer`) before registering.
 
-See [`examples/custom_fonts.rs`](examples/custom_fonts.rs) for a multi-family demo.
+See [`examples/05_custom_fonts_and_unicode.rs`](https://github.com/rafael-arreola/zpl-forge/blob/main/examples/05_custom_fonts_and_unicode.rs) for a standalone custom-font and Unicode demo (it runs out of the box with embedded fonts and loads `examples/fonts/Lato.ttf` when present). Running `bash examples/fonts/download_fonts.sh` is optional and only needed to showcase `Lato.ttf` locally; the test suite runs offline without downloads.
 
 ## Supported ZPL II Commands
 
@@ -208,7 +209,7 @@ See [`examples/custom_fonts.rs`](examples/custom_fonts.rs) for a multi-family de
 | `^BL`         | LOGMARS                | Code 39 with mandatory Mod-43 check digit                              |
 | `^BM`         | MSI                    | Native encoder, honors `e` (print check digit in HRI)                  |
 | `^BP`         | Plessey                | Native encoder, 8-bit CRC, 2:1 3-module bars                           |
-| `^BQ`         | QR Code                | ECC `L`/`M`/`Q`/`H`, masks `0..7` + ISO-exact auto mask, manual modes  |
+| `^BQ`         | QR Code                | ECC `L`/`M`/`Q`/`H`, masks `0..7` + ISO-exact auto mask via `extended-barcodes` (`bwipp-rs`) when `mask` is omitted, manual modes |
 | `^BR`         | GS1 DataBar (RSS)      | Types `1..12` + composite CCA/CCB (`extended-barcodes`)                |
 | `^BS`         | UPC/EAN Extensions     | Native 2- and 5-digit add-on encoder                                   |
 | `^BT`         | TLC39                  | Native composite of Code 39 + MicroPDF417 (`extended-barcodes`)        |
@@ -216,7 +217,7 @@ See [`examples/custom_fonts.rs`](examples/custom_fonts.rs) for a multi-family de
 | `^BX`         | Data Matrix (ECC 200)  | 8 params, square (`a=1` default) / rect (`a=2`), GS1 `_1` / `_dNNN`    |
 | `^BZ`         | POSTNET                | Native 5-bar postal encoder, integer-rounded dot pitch                 |
 
-> **Breaking ZPL II fix:** `^BB` is now **CODABLOCK-F** and **ANSI Codabar** is **`^BK`**, matching the official Zebra ZPL II specification.
+> **Breaking changes in `0.3.2`:** `^BB` is now **CODABLOCK-F** and **ANSI Codabar** is **`^BK`** (matching the official Zebra ZPL II specification), `ZplForgeBackend::setup_font_manager` takes `Arc<FontManager>`, and `ZplError` is marked `#[non_exhaustive]`.
 
 ### Layout, Text, Graphics & Control
 
@@ -265,7 +266,7 @@ python3 tools/parity.py --report
 
 - **Page / Raster Dimensions:** Bounded to `8192 × 8192` dots/pixels.
 - **`^GF` & Custom Images:** Decoded payloads capped at **10 MiB** before expansion or resizing.
-- **Bounded Caches:** Shared barcode cache (`8 MiB` / 256 entries), PNG `^GIC` cache (`16 MiB` / 64 entries), and ZPL `^GFA` cache (`16 MiB` / 128 entries) use compact hash keys and LRU eviction.
+- **Bounded Caches:** Shared barcode cache (`8 MiB` / 256 entries, **FIFO** eviction, storing compact `data: Box<str>` keys rather than raw base64 images), PNG `^GIC` cache (`16 MiB` / 64 entries, **LRU**, hash keys), and ZPL `^GFA` cache (`16 MiB` / 128 entries, **LRU**, hash keys).
 - **PDF Unicode:** Native PDF supports full Unicode via Type0/CIDFont Identity-H + `/ToUnicode` (handles characters outside WinAnsi such as `€`, `Ł`, `Ω`, `Ñ`).
 - **`tools::zpl_decode`:** Returns `ZplResult<Vec<u8>>` with strict error reporting on malformed payloads or exceeded limits.
 

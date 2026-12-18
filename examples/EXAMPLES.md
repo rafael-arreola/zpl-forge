@@ -1,105 +1,94 @@
-# ZPL-Forge Examples & Visual Showcase
+# ZPL-Forge Examples
 
-Runnable examples, release-mode timings, and visual previews for `zpl-forge`. Only the lightweight PNG previews embedded here and in [`README.md`](../README.md) are tracked in Git; generated PDFs and Labelary diff outputs are excluded via `.gitignore`.
+Every example in this directory is **completely self-contained**: all imports, inline ZPL, rendering, file output, and timing measurements live inside a single `.rs` file with zero shared helpers or external `.zpl` assets.
 
-## Showcase Modules
+Only the five lightweight PNG previews (`01`–`05`, ~410 KB total) are tracked in Git. Generated PDFs and Labelary parity reports stay excluded via `.gitignore`.
 
-Generated via `cargo run --release --example zpl_showcase` (Apple M1 Max, release mode):
+## Examples Index
 
-| Module | Preview | PNG Time | Native PDF Time | Highlights |
-| :--- | :---: | :---: | :---: | :--- |
-| **1. Shipping Label** | <img src="showcase_01_shipping.png" width="220" alt="Shipping Label" /> | `4.45 ms` | `0.51 ms` | Logistics layout, `^FB` wrapping, `^GB` boxes, Code 128 |
-| **2. Barcode Gallery** | <img src="showcase_02_barcodes.png" width="220" alt="Barcode Gallery" /> | `19.54 ms` | `1.51 ms` | Multi-column gallery across 1D & 2D symbologies (incl. `^BF` MicroPDF417 & `^BK` Codabar) |
-| **3. Graphics & Color** | <img src="showcase_03_graphics.png" width="220" alt="Graphics and Color" /> | `104.12 ms` | `52.28 ms` | `^GF` monochrome bitmap, `^GIC` Base64 color image, `^GTC`/`^GLC` styling |
-| **4. Logic & Custom Fonts** | <img src="showcase_04_logic_and_fonts.png" width="220" alt="Logic and Custom Fonts" /> | `8.20 ms` | `0.61 ms` | `{{var}}` templating, `^IFC` conditions, `^GC`/`^GE`/`^GD` shapes, custom TTF subsetting |
-| **5. Multi-Page Batch** | *(PDF generated locally)* | — | `186.63 ms` | 1,000-page `showcase_05_multi_page.pdf` (`1.95 MB`, `0.187 ms/page`) with XObject deduplication |
+Measured on a **Mac Studio (Apple M1 Max, macOS)** in release mode (`--release`):
 
-### Custom Fonts Gallery (`examples/custom_fonts.rs`)
+| # | Source | Command | Preview | PNG Size / Time | PDF Size / Time | Highlights |
+| :-: | :--- | :--- | :-: | :---: | :---: | :--- |
+| `01` | [`01_shipping_label.rs`](01_shipping_label.rs) | `cargo run --release --example 01_shipping_label` | PNG + PDF | `70 KB` / `16.37 ms` | `16 KB` / `1.37 ms` | 4×6" logistics label, `^FR` badge, `^FB` wrap, `^BQ` QR, `^BC` GS1-128 |
+| `02` | [`02_barcodes_gallery.rs`](02_barcodes_gallery.rs) | `cargo run --release --example 02_barcodes_gallery` | PNG + PDF | `71 KB` / `20.57 ms` | `30 KB` / `3.42 ms` | 19 featured symbologies of 28 supported (1D, postal, 2D, stacked, `^BD` MaxiCode, `^BF`, `^BT`) |
+| `03` | [`03_templates_and_logic.rs`](03_templates_and_logic.rs) | `cargo run --release --example 03_templates_and_logic` | PNG + PDF | `73 KB` / `2.61 ms` | `11 KB` / `1.03 ms` | Zero-copy `VariableResolver`, `MissingVariablePolicy::Error`, extended `^IFC`, `ZplDocument`, `to_official_zpl_with`, `PngBackend::new().fast()` |
+| `04` | [`04_shapes_and_color.rs`](04_shapes_and_color.rs) | `cargo run --release --example 04_shapes_and_color` | PNG + PDF | `97 KB` / `21.32 ms` | `15 KB` / `1.41 ms` | Hollow rounded `^GB`, odd `^GC`, `^GE`, `^GD`, `^FR` over box/circle, `~DG`/`^XG`, `^GLC`/`^GTC`, inline Base64 `^GIC` |
+| `05` | [`05_custom_fonts_and_unicode.rs`](05_custom_fonts_and_unicode.rs) | `cargo run --release --example 05_custom_fonts_and_unicode` | PNG + PDF | `96 KB` / `19.06 ms` | `33 KB` / `1.98 ms` | Built-in `0`, `A`–`H`, `E` (OCR-B), `H` (OCR-A), `P`–`V`, optional `Lato.ttf` subsetting (-94.8%), full Unicode (`€ Ł Ω Ñ`) |
+| `06` | [`06_batch_multipage_pdf.rs`](06_batch_multipage_pdf.rs) | `cargo run --release --example 06_batch_multipage_pdf` | PDF only | — | `2.54 MB` / `447.05 ms` | 1,000 templated pages (`0.447 ms/page`, `2,237 pages/s`), deduplicated `^GF` `ImageXObject` |
 
-<img src="custom_fonts_output.png" width="380" alt="Custom Fonts Output" />
+> **Optional sample fonts:** `05_custom_fonts_and_unicode.rs` runs out of the box with embedded fonts, and automatically loads `examples/fonts/Lato.ttf` when present. The test suite also passes offline using embedded fonts (and verifies `Lato.ttf` additionally when present). To fetch the optional sample open-source fonts locally, run:
+>
+> ```bash
+> bash examples/fonts/download_fonts.sh
+> ```
 
-To download the sample TTF files and regenerate this preview:
+---
+
+## Visual Previews & Source Links
+
+### 1. Shipping Label — [`01_shipping_label.rs`](01_shipping_label.rs)
+
+Complete 4×6" carrier shipping label with borders, grid dividers, inverted `^FR` priority banner and footer, wrapped `^FB` recipient address, tracking QR code (`^BQ`), and GS1-128 barcode (`^BC`).
 
 ```bash
-bash examples/fonts/download_fonts.sh
-cargo run --release --example custom_fonts
+cargo run --release --example 01_shipping_label
 ```
 
-## Running Examples & Parity Tools
+<img src="01_shipping_label.png" width="320" alt="01_shipping_label preview" />
+
+### 2. Barcode Gallery — [`02_barcodes_gallery.rs`](02_barcodes_gallery.rs)
+
+Balanced 2-column showcase of 19 featured ZPL II symbologies out of 28 supported: 1D and postal (`^BC`, `^B3`, `^BE`, `^BU`, `^BK`, `^BZ`, `^B5`, `^BP`, `^B2`) plus 2D and stacked (`^BQ`, `^BX`, `^B7`, `^B0`, `^BD` MaxiCode, `^BR` GS1 DataBar, `^BB` CODABLOCK-F, `^B4` Code 49, `^BF` MicroPDF417, `^BT` TLC39). Requires the default `extended-barcodes` feature.
 
 ```bash
-# 1. Regenerate all showcase PNGs and PDFs locally
-cargo run --release --example zpl_showcase
-
-# 2. Run the visual comparison example
-cargo run --release --example zpl_comparison
-
-# 3. Generate Labelary parity report (output_comparisons/parity_report.md, gitignored)
-python3 tools/parity.py --report
+cargo run --release --example 02_barcodes_gallery
 ```
 
-## Minimal Code Snippets
+<img src="02_barcodes_gallery.png" width="460" alt="02_barcodes_gallery preview" />
 
-### Zero-Copy Variables & Reusable Backend (`render_with`)
+### 3. Templates, Logic & ZPL Editing — [`03_templates_and_logic.rs`](03_templates_and_logic.rs)
 
-```rust
-use zpl_forge::forge::png::PngBackend;
-use zpl_forge::{Resolution, Unit, ZplEngine, ZplForgeBackend};
+End-to-end platform workflow: `{{variables}}` bound with a zero-copy slice resolver, `MissingVariablePolicy::Error`, all four `^IFC` predicate forms (`badge`, `!unpaid`, `tier==vip`, `status!=draft`), `engine.variables()`, `engine.diagnostics()`, reusable `engine.render_with` with `PngBackend::new().fast()`, `ZplDocument` (`shift`, `rescale_dpi`, `format_pretty`), and `to_official_zpl_with`.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let zpl = "^XA^FO50,50^A0N,40,40^FDOrder {{ID}} - {{NAME}}^FS^XZ";
-    let engine = ZplEngine::new(zpl, Unit::Inches(4.0), Unit::Inches(2.0), Resolution::Dpi203)?;
-
-    let mut backend = PngBackend::new().fast();
-    engine.render_with(&mut backend, &[("ID", "1001"), ("NAME", "Ana")])?;
-    let png = backend.finalize()?;
-    std::fs::write("order.png", png)?;
-    Ok(())
-}
+```bash
+cargo run --release --example 03_templates_and_logic
 ```
 
-### Custom Color Extensions (`^GIC`, `^GLC`, `^GTC`) & Official ZPL Export
+<img src="03_templates_and_logic.png" width="320" alt="03_templates_and_logic preview" />
 
-```rust
-use zpl_forge::{render_pdf, render_png, to_official_zpl_with};
+### 4. Shapes, Reversals & Color Extensions — [`04_shapes_and_color.rs`](04_shapes_and_color.rs)
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let zpl = r#"
-        ^XA
-        ^GLC#FF5733
-        ^FO50,50^GB200,100,5^FS
-        ^GTC#2E86C1
-        ^CF0,40
-        ^FO70,80^FDHello {{TARGET}}^FS
-        ^XZ
-    "#;
+Demonstrates hollow rounded `^GB` boxes, white-bordered boxes over black fills, odd-diameter `^GC` circles (`d=79`), `^GE` ellipses, `^GD` diagonals (`R`/`L`), `^FR` white-on-black text and barcodes over boxes and circles, `~DG`/`^XG` 4× magnified monochrome graphics, custom RGB colors (`^GLC`/`^GTC`), and an inline 48×48 Base64 PNG badge (`^GIC`).
 
-    let _png = render_png(zpl)?;
-    let _pdf = render_pdf(zpl)?;
-    let _official_zpl = to_official_zpl_with(zpl, &[("TARGET", "World")])?;
-    Ok(())
-}
+```bash
+cargo run --release --example 04_shapes_and_color
 ```
 
-### Custom TTF/OTF Font with Automatic PDF Subsetting
+<img src="04_shapes_and_color.png" width="340" alt="04_shapes_and_color preview" />
 
-```rust
-use std::collections::HashMap;
-use std::sync::Arc;
-use zpl_forge::forge::pdf_native::PdfNativeBackend;
-use zpl_forge::{FontManager, Resolution, Unit, ZplEngine};
+### 5. Custom Fonts, Subsetting & Unicode — [`05_custom_fonts_and_unicode.rs`](05_custom_fonts_and_unicode.rs)
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut font_manager = FontManager::default();
-    let font_bytes = std::fs::read("examples/fonts/Lato.ttf")?;
-    font_manager.register_font_bytes("Lato", font_bytes, 'L', 'L')?;
+Compares scalable `^A0` (normal, condensed, wide), bitmap/OCR fonts (`A`, `B`, `D`, `E`, `F`, `H`), proportional condensed fonts (`P`–`S`), optional custom `Lato.ttf` registration on scalable identifier `'L'` (641 KB raw → 33 KB total subsetted PDF), and full Unicode rendering (`€ 125.00 | Ł Ω Ñ | áéíóú`) in both PNG and Type0/CIDFont PDF.
 
-    let zpl = "^XA^FO50,50^ALN,50,50^FDLato Subsetted PDF^FS^XZ";
-    let mut engine = ZplEngine::new(zpl, Unit::Inches(4.0), Unit::Inches(2.0), Resolution::Dpi203)?;
-    engine.set_fonts(Arc::new(font_manager));
-
-    let pdf_bytes = engine.render(PdfNativeBackend::new(), &HashMap::new())?;
-    std::fs::write("lato.pdf", pdf_bytes)?;
-    Ok(())
-}
+```bash
+cargo run --release --example 05_custom_fonts_and_unicode
 ```
+
+<img src="05_custom_fonts_and_unicode.png" width="340" alt="05_custom_fonts_and_unicode preview" />
+
+### 6. High-Throughput Batch PDF — [`06_batch_multipage_pdf.rs`](06_batch_multipage_pdf.rs)
+
+PDF-only (`--no-default-features --features pdf` supported) benchmark rendering 1,000 templated labels with a shared `^GF` warehouse icon deduplicated into a single PDF `ImageXObject`. Writes `examples/06_batch_multipage_pdf.pdf` locally (excluded from Git).
+
+```bash
+cargo run --release --example 06_batch_multipage_pdf
+```
+
+---
+
+## Parity & Diagnostic Utilities
+
+- [`parity_render.rs`](parity_render.rs) — batch renderer invoked by `python3 tools/parity.py --report` (generates gitignored `output_comparisons/parity_report.md` and 3-panel visual diffs).
+- [`probe_qr.rs`](probe_qr.rs) — sweeps QR mask patterns `0..7` against a reference matrix.
+- [`probe_aztec.rs`](probe_aztec.rs) — sweeps Aztec error-correction and layer combinations against a reference matrix.

@@ -140,7 +140,8 @@ pub enum ZplInstruction {
     /// Starts a new page. Emitted between consecutive `^XA...^XZ` blocks.
     ///
     /// Backends that support multi-page output (PDF) start a fresh page;
-    /// single-surface backends (PNG) may ignore it.
+    /// single-surface backends such as `PngBackend` return an explicit error
+    /// instead of silently overdrawing.
     PageBreak,
     /// Renders a text field.
     Text {
