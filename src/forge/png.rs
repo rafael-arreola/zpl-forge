@@ -45,7 +45,7 @@ const HEX_SQRT3_OVER_2: f32 = 0.866_025_4;
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn transform_rect(
-    x: u32,
+    x: i32,
     y: u32,
     orientation: char,
     full_w: u32,
@@ -59,19 +59,37 @@ fn transform_rect(
         'R' => {
             let nx = full_h as i32 - (ly + h as i32);
             let ny = lx;
-            Rect::at(x as i32 + nx, y as i32 + ny).of_size(h, w)
+            Rect::at(x + nx, y as i32 + ny).of_size(h, w)
         }
         'I' => {
             let nx = full_w as i32 - (lx + w as i32);
             let ny = full_h as i32 - (ly + h as i32);
-            Rect::at(x as i32 + nx, y as i32 + ny).of_size(w, h)
+            Rect::at(x + nx, y as i32 + ny).of_size(w, h)
         }
         'B' => {
             let nx = ly;
             let ny = full_w as i32 - (lx + w as i32);
-            Rect::at(x as i32 + nx, y as i32 + ny).of_size(h, w)
+            Rect::at(x + nx, y as i32 + ny).of_size(h, w)
         }
-        _ => Rect::at(x as i32 + lx, y as i32 + ly).of_size(w, h),
+        _ => Rect::at(x + lx, y as i32 + ly).of_size(w, h),
+    }
+}
+
+/// Anchors bars at `^FO.x` for `'R'` (90° CW) so HRI below the bars sits to the
+/// left of `x`, matching Labelary's `^BCR` placement.
+#[inline]
+fn barcode_anchor_x(
+    x: u32,
+    orientation: char,
+    bars_offset_y: u32,
+    total_h: u32,
+    bars_h: u32,
+) -> i32 {
+    if orientation == 'R' {
+        let shift = total_h.saturating_sub(bars_offset_y.saturating_add(bars_h));
+        x as i32 - shift as i32
+    } else {
+        x as i32
     }
 }
 
@@ -746,6 +764,7 @@ impl ZplForgeBackend for PngBackend {
             ));
         }
         let y_offset = offset as i32;
+        let x_offset = layout.x_offset.round() as i32;
         let text = crate::engine::font::normalize_font_text(font, text);
         let text = text.as_ref();
         let text_w = measure_text_width_scaled(font_ref, &scaled, text).max(1);
@@ -754,6 +773,7 @@ impl ZplForgeBackend for PngBackend {
 
         // Ink can rise above the cap line and descend below the character cell.
         // Keep that padding in the mask, then compensate at the blit anchor.
+        let left_pad = (-x_offset).max(0) as u32;
         let top_pad = (-y_offset).max(0) as u32;
         let descent = scaled.descent();
         let ink_bottom = (layout.baseline - descent).ceil();
@@ -763,14 +783,20 @@ impl ZplForgeBackend for PngBackend {
             ));
         }
         let bottom_pad = (ink_bottom as i32 - font_h as i32).max(0) as u32;
+        let temp_w = text_w
+            .checked_add(left_pad)
+            .ok_or_else(|| ZplError::FontError("Text raster dimensions overflow".into()))?;
         let temp_h = font_h
             .checked_add(top_pad)
             .and_then(|h| h.checked_add(bottom_pad))
             .ok_or_else(|| ZplError::FontError("Text raster dimensions overflow".into()))?;
-        super::validate_raster_dimensions(text_w, temp_h)?;
+        super::validate_raster_dimensions(temp_w, temp_h)?;
 
         if !reverse_print && !matches!(orientation, 'R' | 'I' | 'B') {
             Self::validate_draw_bounds(x, y, text_w, temp_h)?;
+            let draw_x = (x as i32)
+                .checked_add(x_offset)
+                .ok_or_else(|| ZplError::FontError("Text coordinates overflow".into()))?;
             let draw_y = (y as i32)
                 .checked_add(y_offset)
                 .ok_or_else(|| ZplError::FontError("Text coordinates overflow".into()))?;
@@ -778,14 +804,14 @@ impl ZplForgeBackend for PngBackend {
                 Canvas::Gray(img) => draw_text_mut(
                     img,
                     Luma([text_color.0[0]]),
-                    x as i32,
+                    draw_x,
                     draw_y,
                     scale,
                     font_ref,
                     text,
                 ),
                 Canvas::Rgb(img) => {
-                    draw_text_mut(img, text_color, x as i32, draw_y, scale, font_ref, text)
+                    draw_text_mut(img, text_color, draw_x, draw_y, scale, font_ref, text)
                 }
             }
             return Ok(());
@@ -796,11 +822,11 @@ impl ZplForgeBackend for PngBackend {
                 // Keep luma constant under transparent pixels so coverage blending
                 // does not multiply an already coverage-weighted value a second time.
                 let fg_luma = text_color.0[0];
-                let mut tmp = ImageBuffer::from_pixel(text_w, temp_h, LumaA([fg_luma, 0]));
+                let mut tmp = ImageBuffer::from_pixel(temp_w, temp_h, LumaA([fg_luma, 0]));
                 draw_text_mut(
                     &mut tmp,
                     LumaA([fg_luma, 255]),
-                    0,
+                    x_offset + left_pad as i32,
                     y_offset + top_pad as i32,
                     scale,
                     font_ref,
@@ -809,10 +835,10 @@ impl ZplForgeBackend for PngBackend {
 
                 // Only padding landing on the low-index side displaces the cell origin.
                 let (rotated, pad_x, pad_y) = match orientation {
-                    'R' => (rotate90(&tmp), bottom_pad, 0),
+                    'R' => (rotate90(&tmp), bottom_pad, left_pad),
                     'I' => (rotate180(&tmp), 0, bottom_pad),
                     'B' => (rotate270(&tmp), top_pad, 0),
-                    _ => (tmp, 0, top_pad),
+                    _ => (tmp, left_pad, top_pad),
                 };
 
                 let (cw, ch) = img.dimensions();
@@ -842,7 +868,7 @@ impl ZplForgeBackend for PngBackend {
                 // Keep RGB constant under transparent pixels so coverage blending does
                 // not multiply an already coverage-weighted color a second time.
                 let mut tmp = RgbaImage::from_pixel(
-                    text_w,
+                    temp_w,
                     temp_h,
                     Rgba([text_color.0[0], text_color.0[1], text_color.0[2], 0]),
                 );
@@ -850,7 +876,7 @@ impl ZplForgeBackend for PngBackend {
                 draw_text_mut(
                     &mut tmp,
                     text_rgba,
-                    0,
+                    x_offset + left_pad as i32,
                     y_offset + top_pad as i32,
                     scale,
                     font_ref,
@@ -859,13 +885,13 @@ impl ZplForgeBackend for PngBackend {
 
                 // Only padding landing on the low-index side displaces the cell origin.
                 let (rotated, pad_x, pad_y) = match orientation {
-                    // 90° cw: bottom padding lands on the left.
-                    'R' => (rotate90(&tmp), bottom_pad, 0),
+                    // 90° cw: bottom padding lands on the left, left padding on top.
+                    'R' => (rotate90(&tmp), bottom_pad, left_pad),
                     // 180°: bottom padding lands on top.
                     'I' => (rotate180(&tmp), 0, bottom_pad),
                     // 270° cw: top padding lands on the left.
                     'B' => (rotate270(&tmp), top_pad, 0),
-                    _ => (tmp, 0, top_pad),
+                    _ => (tmp, left_pad, top_pad),
                 };
 
                 let (cw, ch) = img.dimensions();
@@ -967,7 +993,9 @@ impl ZplForgeBackend for PngBackend {
         let tf = t as f32;
         let iw = (w.saturating_sub(t.saturating_mul(2))) as f32;
         let ih = (h.saturating_sub(t.saturating_mul(2))) as f32;
-        let r_in = (r_out - tf).max(0.0);
+        // Match Labelary: outer and inner cutouts both apply the same rounding
+        // fraction to their own half-minimum dimension.
+        let r_in = (rounding.min(8) as f32 / 8.0) * (iw.min(ih) * 0.5);
 
         for py in y_start..y_end {
             let cy = (py - y) as f32 + 0.5;
@@ -1659,14 +1687,16 @@ impl ZplForgeBackend for PngBackend {
         h.write_char(cfg.mode);
         let key = CacheKey::new(CACHE_CODE49, h.finish(), data);
         let encoded = get_or_encode(key, || barcodes::encode_code49(&cfg, data))?;
+        // bwipp emits Code 49 as a BitGrid with rowheight=8 and sepheight=1
+        // already baked into grid rows; scale uniformly by module_width.
         self.render_encoded_barcode(
             x,
             y,
             cfg.orientation,
-            rh,
             mw,
             mw,
-            rh,
+            mw,
+            mw,
             &encoded,
             reverse_print,
         )
@@ -1745,33 +1775,40 @@ impl ZplForgeBackend for PngBackend {
 
         let w = max(width, 1);
         let h = max(height, 1);
-        let t = max(thickness, 1).min(w);
-        Self::validate_draw_bounds(x, y, w, h)?;
+        let t = max(thickness, 1);
+        Self::validate_draw_bounds(x, y, w.saturating_add(t), h)?;
 
         let (cw, ch) = self.canvas.dimensions();
-        let x_start = x.min(cw);
         let y_start = y.min(ch);
-        let x_end = x.saturating_add(w).min(cw);
         let y_end = y.saturating_add(h).min(ch);
 
-        let wf = w as f32;
-        let hf = h as f32;
-        let tf = t as f32;
-        let span = wf - tf;
+        let wf = w as f64;
+        let hf = h as f64;
+        let tf = t as f64;
 
+        // Exact parallelogram matching Labelary/Java2D ^GD:
+        // 'L' runs from (x, y)..(x + t, y) to (x + w, y + h)..(x + w + t, y + h),
+        // 'R' runs from (x, y + h)..(x + t, y + h) to (x + w, y)..(x + w + t, y).
+        // Strict interior sampling matches Labelary's edge rounding (e.g. 5px
+        // span on 45-degree 120x120 t=6 vs 6px on 120x60 / 60x120).
         for py in y_start..y_end {
-            let cy = (py - y) as f32 + 0.5;
-            let x_left = if diagonal_orientation == 'L' {
-                (cy / hf) * span
+            let yc = (py - y) as f64 + 0.5;
+            let xl = if diagonal_orientation == 'L' {
+                yc * wf / hf
             } else {
-                ((hf - cy) / hf) * span
+                (hf - yc) * wf / hf
             };
-            let x_right = x_left + tf;
-            for px in x_start..x_end {
-                let cx = (px - x) as f32 + 0.5;
-                if cx >= x_left && cx <= x_right {
-                    self.paint_pixel(px, py, draw_color, reverse_print);
-                }
+            let xr = xl + tf;
+            let mut dx_start = ((xl - 0.5).floor() + 1.0).max(0.0) as u32;
+            let mut dx_end = (xr - 0.5).ceil().max(0.0) as u32;
+            if dx_end <= dx_start {
+                dx_start = xl.round().max(0.0) as u32;
+                dx_end = dx_start.saturating_add(1);
+            }
+            let px_start = x.saturating_add(dx_start).min(cw);
+            let px_end = x.saturating_add(dx_end).min(cw);
+            for px in px_start..px_end {
+                self.paint_pixel(px, py, draw_color, reverse_print);
             }
         }
         Ok(())
@@ -1899,6 +1936,7 @@ impl PngBackend {
         }
 
         let (bars_offset_y, total_h, hri_metrics) = Self::layout_hri(bars_h, mw, hri)?;
+        let anchor_x = barcode_anchor_x(x, orientation, bars_offset_y, total_h, bars_h);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h, bars_w)
         } else {
@@ -1909,8 +1947,11 @@ impl PngBackend {
         let guard_ext = if guard_extend {
             hri_metrics
                 .filter(|_| hri.is_some_and(|h| !h.above))
-                .map_or(0, |(_, text_h, _, gap)| {
-                    (gap + text_h / 2).min(total_h.saturating_sub(bars_h))
+                .map_or(0, |(_, _, _, _)| {
+                    let ext_mod = hri
+                        .and_then(|h| h.split_segments.as_ref())
+                        .map_or(6.0, |s| s.guard_ext_modules);
+                    ((ext_mod * mw_f).round() as u32 + 1).min(total_h.saturating_sub(bars_h))
                 })
         } else {
             0
@@ -1926,7 +1967,7 @@ impl PngBackend {
                 bars_h
             };
             let rect = transform_rect(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 bars_w,
@@ -1942,26 +1983,23 @@ impl PngBackend {
         if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
             let text_ly = if spec.above { 0 } else { bars_h + gap };
             if let Some(split) = &spec.split_segments {
-                let guard_spans = Self::guard_bar_spans(bars, mw_f);
                 self.render_hri_split(
-                    x,
+                    anchor_x,
                     y,
                     orientation,
                     bars_w,
                     total_h,
                     text_ly,
-                    mw,
+                    mw_f,
                     font_char,
                     text_h,
                     text_w,
-                    &guard_spans,
                     split,
-                    spec,
                     reverse_print,
                 )?;
             } else {
                 self.render_hri_plain(
-                    x,
+                    anchor_x,
                     y,
                     orientation,
                     bars_w,
@@ -1999,6 +2037,7 @@ impl PngBackend {
         }
 
         let (bars_offset_y, total_h, hri_metrics) = Self::layout_hri(height, mw, hri)?;
+        let anchor_x = barcode_anchor_x(x, orientation, bars_offset_y, total_h, height);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h, full_w)
         } else {
@@ -2023,7 +2062,7 @@ impl PngBackend {
             let lx = (bar.x_modules * mw_f).round() as i32;
             let bw = (bar.width_modules * mw_f).round().max(1.0) as u32;
             let rect = transform_rect(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 full_w,
@@ -2039,7 +2078,7 @@ impl PngBackend {
         if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
             let text_ly = if spec.above { 0 } else { height + gap };
             self.render_hri_plain(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 full_w,
@@ -2088,6 +2127,7 @@ impl PngBackend {
 
         let (grid_offset_y, total_h, hri_metrics) =
             Self::layout_hri(full_h, hri_module_width.max(1), hri)?;
+        let anchor_x = barcode_anchor_x(x, orientation, grid_offset_y, total_h, full_h);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h, full_w)
         } else {
@@ -2100,7 +2140,8 @@ impl PngBackend {
             for (start_x, run_len) in grid.row_runs(gy) {
                 let lx = (start_x as u32 * cw) as i32;
                 let run_w = run_len as u32 * cw;
-                let rect = transform_rect(x, y, orientation, full_w, total_h, lx, ly, run_w, ch);
+                let rect =
+                    transform_rect(anchor_x, y, orientation, full_w, total_h, lx, ly, run_w, ch);
                 self.paint_rect(rect, reverse_print);
             }
         }
@@ -2108,7 +2149,7 @@ impl PngBackend {
         if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
             let text_ly = if spec.above { 0 } else { full_h + gap };
             self.render_hri_plain(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 full_w,
@@ -2156,6 +2197,7 @@ impl PngBackend {
 
         let (rows_offset_y, total_h, hri_metrics) =
             Self::layout_hri(full_h, module_width.max(1), hri)?;
+        let anchor_x = barcode_anchor_x(x, orientation, rows_offset_y, total_h, full_h);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h, full_w)
         } else {
@@ -2172,7 +2214,8 @@ impl PngBackend {
                 let bx = (bar.x * scale).round() as i32;
                 let bx2 = ((bar.x + bar.width) * scale).round() as i32;
                 let bw = (bx2 - bx).max(1) as u32;
-                let rect = transform_rect(x, y, orientation, full_w, total_h, bx, ly, bw, rh);
+                let rect =
+                    transform_rect(anchor_x, y, orientation, full_w, total_h, bx, ly, bw, rh);
                 self.paint_rect(rect, reverse_print);
             }
         }
@@ -2180,7 +2223,7 @@ impl PngBackend {
         if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
             let text_ly = if spec.above { 0 } else { full_h + gap };
             self.render_hri_plain(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 full_w,
@@ -2213,11 +2256,11 @@ impl PngBackend {
         } else {
             203.0
         };
-        // Standard MaxiCode pitch is ~0.035 in (0.88 mm), yielding a ~1 in × 1 in symbol.
-        let pitch_x = (dpi * 0.035).max(3.0);
+        // Standard MaxiCode 1-inch width (`cols + 0.5` pitch units), matching `pdf_native.rs`.
+        let pitch_x = (dpi / (grid.cols as f32 + 0.5)).max(3.0);
         let pitch_y = pitch_x * HEX_SQRT3_OVER_2;
         let hex_r = pitch_x / 3.0_f32.sqrt();
-        let draw_r = hex_r * 0.92;
+        let draw_r = hex_r * 0.90;
         let draw_ap = draw_r * HEX_SQRT3_OVER_2;
 
         let sym_w = ((grid.cols as f32 + 0.5) * pitch_x).ceil() as u32;
@@ -2259,18 +2302,20 @@ impl PngBackend {
             // Standard MaxiCode center sits at row 16 (even), col 14.5 in pitch units.
             let bull_cx = x as f32 + 14.5 * pitch_x;
             let bull_cy = y as f32 + 16.0 * pitch_y + hex_r;
-            let outer = 3.0 * pitch_x;
+            // ISO/IEC 16023 ring radii in pitch_x units, matching `pdf_native.rs`.
+            const BULLSEYE_RINGS: [(f32, f32); 3] = [(0.63, 1.39), (2.15, 2.91), (3.67, 4.43)];
+            let outer = BULLSEYE_RINGS[2].1 * pitch_x;
             let px0 = ((bull_cx - outer).floor().max(0.0) as u32).min(cw);
             let px1 = ((bull_cx + outer).ceil().max(0.0) as u32).min(cw);
             let py0 = ((bull_cy - outer).floor().max(0.0) as u32).min(ch);
             let py1 = ((bull_cy + outer).ceil().max(0.0) as u32).min(ch);
 
-            let r1_in = (0.5 * pitch_x).powi(2);
-            let r1_out = (1.0 * pitch_x).powi(2);
-            let r2_in = (1.5 * pitch_x).powi(2);
-            let r2_out = (2.0 * pitch_x).powi(2);
-            let r3_in = (2.5 * pitch_x).powi(2);
-            let r3_out = (3.0 * pitch_x).powi(2);
+            let r1_in = (BULLSEYE_RINGS[0].0 * pitch_x).powi(2);
+            let r1_out = (BULLSEYE_RINGS[0].1 * pitch_x).powi(2);
+            let r2_in = (BULLSEYE_RINGS[1].0 * pitch_x).powi(2);
+            let r2_out = (BULLSEYE_RINGS[1].1 * pitch_x).powi(2);
+            let r3_in = (BULLSEYE_RINGS[2].0 * pitch_x).powi(2);
+            let r3_out = (BULLSEYE_RINGS[2].1 * pitch_x).powi(2);
 
             for py in py0..py1 {
                 let dy = (py as f32 + 0.5) - bull_cy;
@@ -2298,18 +2343,25 @@ impl PngBackend {
         module_width: u32,
         hri: Option<&HriSpec>,
     ) -> ZplResult<(u32, u32, Option<(char, u32, u32, u32)>)> {
-        let Some(_spec) = hri else {
+        let Some(spec) = hri else {
             return Ok((0, bars_h, None));
         };
-        let (font_char, text_h, text_w, gap) =
+        let (font_char, text_h, text_w, base_gap) =
             crate::engine::font::interpretation_metrics(module_width);
+        // Split EAN/UPC HRI sits 4 dots below normal bars (y=154..167 at h=100)
+        // tucked cleanly beside the extended guard bars (y=50..162).
+        let gap = if spec.split_segments.is_some() {
+            base_gap.min(4)
+        } else {
+            base_gap
+        };
         let hri_band = text_h
             .checked_add(gap)
             .ok_or_else(|| ZplError::BackendError("Barcode HRI band overflows".into()))?;
         let total_h = bars_h
             .checked_add(hri_band)
             .ok_or_else(|| ZplError::BackendError("Barcode height overflows".into()))?;
-        let bars_offset_y = if _spec.above { hri_band } else { 0 };
+        let bars_offset_y = if spec.above { hri_band } else { 0 };
         Ok((
             bars_offset_y,
             total_h,
@@ -2317,30 +2369,10 @@ impl PngBackend {
         ))
     }
 
-    /// Groups contiguous `BarKind::Guard` bars into `(start_px, end_px)` spans.
-    fn guard_bar_spans(bars: &[LinearBar], mw_f: f32) -> Vec<(f32, f32)> {
-        let mut spans: Vec<(f32, f32)> = Vec::new();
-        for bar in bars {
-            if bar.kind != BarKind::Guard {
-                continue;
-            }
-            let s = bar.x * mw_f;
-            let e = (bar.x + bar.width) * mw_f;
-            if let Some(last) = spans.last_mut()
-                && s - last.1 <= 2.0 * mw_f
-            {
-                last.1 = e;
-                continue;
-            }
-            spans.push((s, e));
-        }
-        spans
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn render_hri_segment(
         &mut self,
-        x: u32,
+        x: i32,
         y: u32,
         orientation: char,
         full_w: u32,
@@ -2388,7 +2420,7 @@ impl PngBackend {
     #[allow(clippy::too_many_arguments)]
     fn render_hri_plain(
         &mut self,
-        x: u32,
+        x: i32,
         y: u32,
         orientation: char,
         full_w: u32,
@@ -2425,49 +2457,48 @@ impl PngBackend {
     #[allow(clippy::too_many_arguments)]
     fn render_hri_split(
         &mut self,
-        x: u32,
+        x: i32,
         y: u32,
         orientation: char,
         full_w: u32,
         total_h: u32,
         text_ly: u32,
-        mw: u32,
+        mw_f: f32,
         font_char: char,
         text_h: u32,
         text_w: u32,
-        guard_spans: &[(f32, f32)],
         split: &HriSplit,
-        spec: &HriSpec,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let center_in = |start: f32, end: f32, txt: &str, backend: &Self| -> i32 {
+        let center_in = |start_mod: f32, end_mod: f32, txt: &str, backend: &Self| -> i32 {
             let tw = backend.get_text_width(txt, font_char, Some(text_h), Some(text_w)) as f32;
-            ((start + end - tw) * 0.5).round() as i32
+            (((start_mod + end_mod) * mw_f - tw) * 0.5).round() as i32
         };
 
-        if guard_spans.len() >= 3 {
-            let (g0s, g0e) = guard_spans[0];
-            let (g1s, g1e) = guard_spans[1];
-            let (g2s, g2e) = guard_spans[2];
-            if let Some(lg) = &split.left_guard {
-                let tw = self.get_text_width(lg, font_char, Some(text_h), Some(text_w)) as i32;
-                let lx = g0s.round() as i32 - tw - mw as i32;
-                self.render_hri_segment(
-                    x,
-                    y,
-                    orientation,
-                    full_w,
-                    total_h,
-                    lx,
-                    text_ly,
-                    font_char,
-                    text_h,
-                    text_w,
-                    lg,
-                    reverse_print,
-                )?;
-            }
-            let lx_l = center_in(g0e, g1s, &split.left_group, self);
+        if let Some(lg) = &split.left_guard {
+            let tw = self.get_text_width(lg, font_char, Some(text_h), Some(text_w)) as f32;
+            // Font A carries a 1*mw trailing cell gap and -0.5*mw x_offset;
+            // compensate so the glyph's ink right edge lands on left_guard_x_mod.
+            let lx = (split.left_guard_x_mod * mw_f - tw + 1.5 * mw_f).round() as i32;
+            self.render_hri_segment(
+                x,
+                y,
+                orientation,
+                full_w,
+                total_h,
+                lx,
+                text_ly,
+                font_char,
+                text_h,
+                text_w,
+                lg,
+                reverse_print,
+            )?;
+        }
+
+        if !split.left_group.is_empty() {
+            let (s_mod, e_mod) = split.left_group_range;
+            let lx_l = center_in(s_mod, e_mod, &split.left_group, self);
             self.render_hri_segment(
                 x,
                 y,
@@ -2482,7 +2513,12 @@ impl PngBackend {
                 &split.left_group,
                 reverse_print,
             )?;
-            let lx_r = center_in(g1e, g2s, &split.right_group, self);
+        }
+
+        if !split.right_group.is_empty()
+            && let Some((s_mod, e_mod)) = split.right_group_range
+        {
+            let lx_r = center_in(s_mod, e_mod, &split.right_group, self);
             self.render_hri_segment(
                 x,
                 y,
@@ -2497,100 +2533,27 @@ impl PngBackend {
                 &split.right_group,
                 reverse_print,
             )?;
-            if let Some(rg) = &split.right_guard {
-                let lx = g2e.round() as i32 + mw as i32;
-                self.render_hri_segment(
-                    x,
-                    y,
-                    orientation,
-                    full_w,
-                    total_h,
-                    lx,
-                    text_ly,
-                    font_char,
-                    text_h,
-                    text_w,
-                    rg,
-                    reverse_print,
-                )?;
-            }
-            return Ok(());
         }
 
-        if guard_spans.len() == 2 {
-            let (g0s, g0e) = guard_spans[0];
-            let (g1s, g1e) = guard_spans[1];
-            if let Some(lg) = &split.left_guard {
-                let tw = self.get_text_width(lg, font_char, Some(text_h), Some(text_w)) as i32;
-                let lx = g0s.round() as i32 - tw - mw as i32;
-                self.render_hri_segment(
-                    x,
-                    y,
-                    orientation,
-                    full_w,
-                    total_h,
-                    lx,
-                    text_ly,
-                    font_char,
-                    text_h,
-                    text_w,
-                    lg,
-                    reverse_print,
-                )?;
-            }
-            let mid = if split.right_group.is_empty() {
-                split.left_group.clone()
-            } else {
-                format!("{}{}", split.left_group, split.right_group)
-            };
-            let lx_m = center_in(g0e, g1s, &mid, self);
+        if let (Some(rg), Some(r_mod)) = (&split.right_guard, split.right_guard_x_mod) {
+            let lx = (r_mod * mw_f - 0.5 * mw_f).round() as i32;
             self.render_hri_segment(
                 x,
                 y,
                 orientation,
                 full_w,
                 total_h,
-                lx_m,
+                lx,
                 text_ly,
                 font_char,
                 text_h,
                 text_w,
-                &mid,
+                rg,
                 reverse_print,
             )?;
-            if let Some(rg) = &split.right_guard {
-                let lx = g1e.round() as i32 + mw as i32;
-                self.render_hri_segment(
-                    x,
-                    y,
-                    orientation,
-                    full_w,
-                    total_h,
-                    lx,
-                    text_ly,
-                    font_char,
-                    text_h,
-                    text_w,
-                    rg,
-                    reverse_print,
-                )?;
-            }
-            return Ok(());
         }
 
-        self.render_hri_plain(
-            x,
-            y,
-            orientation,
-            full_w,
-            total_h,
-            text_ly,
-            font_char,
-            text_h,
-            text_w,
-            &spec.text,
-            reverse_print,
-        )
+        Ok(())
     }
 }
 
@@ -2832,7 +2795,7 @@ mod tests {
             "expected bullseye + hex cell pixels, got {black_count}"
         );
 
-        let pitch_x = 203.0_f32 * 0.035;
+        let pitch_x = 203.0_f32 / 30.5;
         let pitch_y = pitch_x * HEX_SQRT3_OVER_2;
         let hex_r = pitch_x / 3.0_f32.sqrt();
         // Even row 0 col 0 center is at 0.5 * pitch_x; odd row 1 col 0 shifts to 1.0 * pitch_x.
@@ -2848,28 +2811,28 @@ mod tests {
             ),
             [0, 0, 0]
         );
-        // Bullseye center at row 16, col 14.5 is light inside ring 1.
+        // Bullseye center at row 16, col 14.5 is light inside ISO/IEC 16023 ring 1.
         let cx = (10.0 + 14.5 * pitch_x) as u32;
         let cy = (10.0 + 16.0 * pitch_y + hex_r) as u32;
         assert_eq!(b.canvas.pixel_rgb(cx, cy), [255, 255, 255]);
         assert_eq!(
-            b.canvas.pixel_rgb(cx + (0.75 * pitch_x) as u32, cy),
+            b.canvas.pixel_rgb(cx + (1.01 * pitch_x) as u32, cy),
             [0, 0, 0]
         );
         assert_eq!(
-            b.canvas.pixel_rgb(cx + (1.25 * pitch_x) as u32, cy),
+            b.canvas.pixel_rgb(cx + (1.77 * pitch_x) as u32, cy),
             [255, 255, 255]
         );
         assert_eq!(
-            b.canvas.pixel_rgb(cx + (1.75 * pitch_x) as u32, cy),
+            b.canvas.pixel_rgb(cx + (2.53 * pitch_x) as u32, cy),
             [0, 0, 0]
         );
         assert_eq!(
-            b.canvas.pixel_rgb(cx + (2.25 * pitch_x) as u32, cy),
+            b.canvas.pixel_rgb(cx + (3.29 * pitch_x) as u32, cy),
             [255, 255, 255]
         );
         assert_eq!(
-            b.canvas.pixel_rgb(cx + (2.75 * pitch_x) as u32, cy),
+            b.canvas.pixel_rgb(cx + (4.05 * pitch_x) as u32, cy),
             [0, 0, 0]
         );
 
@@ -2881,7 +2844,7 @@ mod tests {
             .unwrap();
         assert_eq!(rev.canvas.pixel_rgb(cx, cy), [0, 0, 0]);
         assert_eq!(
-            rev.canvas.pixel_rgb(cx + (0.75 * pitch_x) as u32, cy),
+            rev.canvas.pixel_rgb(cx + (1.01 * pitch_x) as u32, cy),
             [255, 255, 255]
         );
     }
@@ -2910,18 +2873,33 @@ mod tests {
     #[test]
     fn hri_rotates_with_barcode_orientation() {
         let mut b = new_canvas(200, 400);
-        b.draw_code128(20, 20, 'R', 50, 2, 'Y', 'N', 'N', 'N', "1234", false)
+        b.draw_code128(40, 20, 'R', 50, 2, 'Y', 'N', 'N', 'N', "1234", false)
             .unwrap();
         let (_, text_h, _, gap) = crate::engine::font::interpretation_metrics(2);
-        // Under 'R' (90 deg CW) with HRI below, bars sit on the right [20+gap+text_h, ...)
-        // and rotated HRI sits on the left [20, 20+text_h).
-        let hri_ink = (20..20 + text_h)
+        // Under 'R' (90 deg CW) with HRI below, Labelary anchors bars at ^FO.x [40, 90)
+        // and places rotated HRI to the left [40 - gap - text_h, 40 - gap).
+        let hri_x = 40 - gap - text_h;
+        let hri_ink = (hri_x..hri_x + text_h)
             .any(|px| (20..380).any(|py| b.canvas.pixel_rgb(px, py) != [255, 255, 255]));
-        let bar_x = 20 + text_h + gap;
-        let bar_ink = (bar_x..bar_x + 50)
-            .any(|px| (20..380).any(|py| b.canvas.pixel_rgb(px, py) == [0, 0, 0]));
-        assert!(hri_ink, "expected rotated HRI ink on left side for 'R'");
-        assert!(bar_ink, "expected rotated bar ink shifted right for 'R'");
+        let bar_ink =
+            (40..90).any(|px| (20..380).any(|py| b.canvas.pixel_rgb(px, py) == [0, 0, 0]));
+        assert!(hri_ink, "expected rotated HRI ink left of ^FO.x for 'R'");
+        assert!(
+            bar_ink,
+            "expected rotated bar ink anchored at ^FO.x for 'R'"
+        );
+        let gap_clean = (40 - gap..40)
+            .all(|px| (20..380).all(|py| b.canvas.pixel_rgb(px, py) == [255, 255, 255]));
+        assert!(gap_clean, "expected clean gap between HRI and bars for 'R'");
+
+        // Near canvas left edge (x < text_h + gap), HRI clamps safely >= 0 without underflow.
+        let mut edge = new_canvas(120, 400);
+        edge.draw_code128(8, 20, 'R', 50, 2, 'Y', 'N', 'N', 'N', "1234", false)
+            .unwrap();
+        assert!(
+            (8..58).any(|px| (20..380).any(|py| edge.canvas.pixel_rgb(px, py) == [0, 0, 0])),
+            "expected edge-clamped 'R' bars still anchored at x=8"
+        );
     }
 
     fn encode_png_b64(img: &RgbImage) -> String {

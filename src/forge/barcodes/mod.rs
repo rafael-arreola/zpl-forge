@@ -308,7 +308,9 @@ pub enum BarcodeGeometry {
 }
 
 /// Split human-readable digit groups for retail EAN/UPC guard-bar layouts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// All module coordinates are measured from the left edge of bar 0 (`0.0`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct HriSplit {
     /// Optional leading guard digit rendered outside the left guard (e.g. EAN-13, UPC-A, UPC-E).
     pub left_guard: Option<String>,
@@ -318,10 +320,22 @@ pub struct HriSplit {
     pub right_group: String,
     /// Optional trailing guard digit rendered outside the right guard (e.g. UPC-A, UPC-E).
     pub right_guard: Option<String>,
+    /// Right-edge anchor module coordinate for `left_guard` (right-aligned before bar 0,
+    /// e.g. `-6.5` matching Labelary's 13px gap at `mw=2`). `0.0` when `left_guard` is `None`.
+    pub left_guard_x_mod: f32,
+    /// Inner bar module span `[start_mod, end_mod)` for `left_group`.
+    pub left_group_range: (f32, f32),
+    /// Inner bar module span `[start_mod, end_mod)` for `right_group`, or `None` for UPC-E.
+    pub right_group_range: Option<(f32, f32)>,
+    /// Left-edge anchor module coordinate for `right_guard` (left-aligned after the last bar,
+    /// e.g. UPC-A `Some(97.5)`, UPC-E `Some(53.5)` matching Labelary's 5px gap at `mw=2`).
+    pub right_guard_x_mod: Option<f32>,
+    /// Extended guard drop below normal bars in modules (`6.0` matching Labelary's 12px at `mw=2`).
+    pub guard_ext_modules: f32,
 }
 
 /// Human-readable interpretation (HRI) line specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HriSpec {
     /// Full display text (with invocation tokens stripped and check digits added/omitted per config).
     pub text: String,

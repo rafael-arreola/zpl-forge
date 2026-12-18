@@ -120,6 +120,47 @@ mod imp {
         }
     }
 
+    /// Encodes a `^BQ` QR Code via `bwipp-rs` (`qrcode` crate) for ISO-optimal auto-masking
+    /// matching Zebra/Labelary when no explicit mask (0–7) is requested.
+    pub(crate) fn encode_qrcode_auto_mask(ec_level: &str, payload: &str) -> Option<BitGrid> {
+        let opts = Options::default().with("eclevel", ec_level);
+        match Symbology::QrCode.encode(payload, &opts) {
+            Ok(Encoded::Matrix(m)) => Some(bwipp_matrix_to_bitgrid(&m)),
+            _ => None,
+        }
+    }
+
+    /// Encodes a `^B7` PDF417 symbol via `bwipp-rs` for ISO/IEC 15438 compaction parity with
+    /// Zebra/Labelary when no explicit `rows` constraint is requested.
+    pub(crate) fn encode_pdf417_iso(
+        ec_level: u8,
+        columns: Option<u32>,
+        truncate: bool,
+        data: &str,
+    ) -> Option<BitGrid> {
+        let sym = if truncate {
+            Symbology::Pdf417Truncated
+        } else {
+            Symbology::Pdf417
+        };
+        let try_cols = |cols: u32| -> Option<BitGrid> {
+            let opts = Options::default()
+                .with("eclevel", ec_level.min(8).to_string())
+                .with("columns", cols.to_string());
+            match sym.encode(data, &opts) {
+                Ok(Encoded::Matrix(m)) if (3..=90).contains(&m.height()) => {
+                    Some(bwipp_matrix_to_bitgrid(&m))
+                }
+                _ => None,
+            }
+        };
+        match columns {
+            Some(c) => try_cols(c),
+            // Default to 1 data column (matching Zebra/Labelary), falling back to auto.
+            None => try_cols(1).or_else(|| try_cols(0)),
+        }
+    }
+
     /// Encodes `^BD` UPS MaxiCode into a packed [`HexGrid`].
     pub fn encode_maxicode(cfg: &MaxiCodeConfig, data: &str) -> ZplResult<EncodedBarcode> {
         let mode = if (2..=6).contains(&cfg.mode) {
@@ -436,6 +477,21 @@ pub fn encode_tlc39(cfg: &Tlc39Config, data: &str) -> ZplResult<EncodedBarcode> 
         let _ = (cfg, data);
         Err(disabled_err("TLC39 (^BT)"))
     }
+}
+
+#[cfg(all(feature = "extended-barcodes", any(feature = "png", feature = "pdf")))]
+pub(crate) fn encode_qrcode_auto_mask(ec_level: &str, payload: &str) -> Option<super::BitGrid> {
+    imp::encode_qrcode_auto_mask(ec_level, payload)
+}
+
+#[cfg(all(feature = "extended-barcodes", any(feature = "png", feature = "pdf")))]
+pub(crate) fn encode_pdf417_iso(
+    ec_level: u8,
+    columns: Option<u32>,
+    truncate: bool,
+    data: &str,
+) -> Option<super::BitGrid> {
+    imp::encode_pdf417_iso(ec_level, columns, truncate, data)
 }
 
 #[cfg(all(test, feature = "extended-barcodes"))]

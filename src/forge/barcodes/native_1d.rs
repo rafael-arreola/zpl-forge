@@ -742,6 +742,10 @@ fn encode_5bar_postal(
     let sum: u32 = digits.iter().map(|&d| u32::from(d)).sum();
     let check = ((10 - (sum % 10)) % 10) as u8;
 
+    let mw = cfg.module_width.max(1) as f32;
+    let pitch_dots = (POSTAL_PITCH_MODULES * mw).round().max(mw + 1.0);
+    let pitch_modules = pitch_dots / mw;
+
     let count = digits.len() * 5 + 7;
     let mut bars = Vec::with_capacity(count);
     let mut x = 0.0f32;
@@ -755,7 +759,7 @@ fn encode_5bar_postal(
                 PostalBarHeight::Half
             },
         });
-        x += POSTAL_PITCH_MODULES;
+        x += pitch_modules;
     };
 
     push_bar(true); // leading frame bar
@@ -767,7 +771,7 @@ fn encode_5bar_postal(
     }
     push_bar(true); // trailing frame bar
 
-    let total_width_modules = (x - POSTAL_PITCH_MODULES + 1.0).max(1.0);
+    let total_width_modules = (x - pitch_modules + 1.0).max(1.0);
     let hri = HriSpec::from_config(
         data.to_string(),
         cfg.interpretation_line,
@@ -816,7 +820,7 @@ fn encode_discrete_2of5(
     cfg: &Barcode1DConfig,
     data: &str,
     name: &str,
-    allow_check_digit: bool,
+    industrial: bool,
 ) -> ZplResult<EncodedBarcode> {
     let mut digits: Vec<u8> = data
         .bytes()
@@ -828,23 +832,33 @@ fn encode_discrete_2of5(
             "{name} payload must contain digits"
         )));
     }
-    if allow_check_digit && cfg.check_digit.eq_ignore_ascii_case(&'Y') {
+    if industrial && cfg.check_digit.eq_ignore_ascii_case(&'Y') {
         digits.push(gs1_mod10(&digits));
     }
 
     let ratio = cfg.ratio.clamp(2.0, 3.0);
     let mut runs = Vec::with_capacity(digits.len() * 10 + 12);
 
-    // Start: wide bar, narrow space, wide bar, narrow space, narrow bar, narrow space.
-    runs.extend_from_slice(&[ratio, 1.0, ratio, 1.0, 1.0, 1.0]);
+    if industrial {
+        // Industrial 2 of 5 start: wide bar, narrow space, wide bar, narrow space, narrow bar, narrow space.
+        runs.extend_from_slice(&[ratio, 1.0, ratio, 1.0, 1.0, 1.0]);
+    } else {
+        // Standard 2 of 5 (^BJ) start: narrow bar, narrow space, narrow bar, narrow space.
+        runs.extend_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+    }
     for &d in &digits {
         for &bit in &CODE2OF5_DIGITS[d as usize] {
             runs.push(if bit == 1 { ratio } else { 1.0 });
             runs.push(1.0);
         }
     }
-    // Stop: wide bar, narrow space, narrow bar, narrow space, wide bar.
-    runs.extend_from_slice(&[ratio, 1.0, 1.0, 1.0, ratio]);
+    if industrial {
+        // Industrial 2 of 5 stop: wide bar, narrow space, narrow bar, narrow space, wide bar.
+        runs.extend_from_slice(&[ratio, 1.0, 1.0, 1.0, ratio]);
+    } else {
+        // Standard 2 of 5 (^BJ) stop: wide bar, narrow space, narrow bar.
+        runs.extend_from_slice(&[ratio, 1.0, 1.0]);
+    }
 
     let (bars, total_modules) = runs_to_linear_bars(&runs);
     let hri_text: String = digits.iter().map(|&d| (b'0' + d) as char).collect();
@@ -871,7 +885,7 @@ pub fn encode_industrial_2of5(cfg: &Barcode1DConfig, data: &str) -> ZplResult<En
 
 /// Encodes a `^BJ` Standard 2 of 5 barcode.
 pub fn encode_standard_2of5(cfg: &Barcode1DConfig, data: &str) -> ZplResult<EncodedBarcode> {
-    encode_discrete_2of5(cfg, data, "Standard 2 of 5", true)
+    encode_discrete_2of5(cfg, data, "Standard 2 of 5", false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,26 +1153,27 @@ pub fn encode_msi(cfg: &Barcode1DConfig, data: &str) -> ZplResult<EncodedBarcode
 /// 8-bit CRC generator polynomial `0x1E9` (`[1, 1, 1, 1, 0, 1, 0, 0, 1]`).
 const PLESSEY_POLY: [u8; 9] = [1, 1, 1, 1, 0, 1, 0, 0, 1];
 
+/// Zebra/Labelary 2:1 Plessey bit pairs (`0` = `[1, 2]`, `1` = `[2, 1]`, 3 modules/bit).
 const PLESSEY_PATTERNS: [[u8; 8]; 16] = [
-    [1, 4, 1, 4, 1, 4, 1, 4], // 0
-    [3, 2, 1, 4, 1, 4, 1, 4], // 1
-    [1, 4, 3, 2, 1, 4, 1, 4], // 2
-    [3, 2, 3, 2, 1, 4, 1, 4], // 3
-    [1, 4, 1, 4, 3, 2, 1, 4], // 4
-    [3, 2, 1, 4, 3, 2, 1, 4], // 5
-    [1, 4, 3, 2, 3, 2, 1, 4], // 6
-    [3, 2, 3, 2, 3, 2, 1, 4], // 7
-    [1, 4, 1, 4, 1, 4, 3, 2], // 8
-    [3, 2, 1, 4, 1, 4, 3, 2], // 9
-    [1, 4, 3, 2, 1, 4, 3, 2], // A
-    [3, 2, 3, 2, 1, 4, 3, 2], // B
-    [1, 4, 1, 4, 3, 2, 3, 2], // C
-    [3, 2, 1, 4, 3, 2, 3, 2], // D
-    [1, 4, 3, 2, 3, 2, 3, 2], // E
-    [3, 2, 3, 2, 3, 2, 3, 2], // F
+    [1, 2, 1, 2, 1, 2, 1, 2], // 0
+    [2, 1, 1, 2, 1, 2, 1, 2], // 1
+    [1, 2, 2, 1, 1, 2, 1, 2], // 2
+    [2, 1, 2, 1, 1, 2, 1, 2], // 3
+    [1, 2, 1, 2, 2, 1, 1, 2], // 4
+    [2, 1, 1, 2, 2, 1, 1, 2], // 5
+    [1, 2, 2, 1, 2, 1, 1, 2], // 6
+    [2, 1, 2, 1, 2, 1, 1, 2], // 7
+    [1, 2, 1, 2, 1, 2, 2, 1], // 8
+    [2, 1, 1, 2, 1, 2, 2, 1], // 9
+    [1, 2, 2, 1, 1, 2, 2, 1], // A
+    [2, 1, 2, 1, 1, 2, 2, 1], // B
+    [1, 2, 1, 2, 2, 1, 2, 1], // C
+    [2, 1, 1, 2, 2, 1, 2, 1], // D
+    [1, 2, 2, 1, 2, 1, 2, 1], // E
+    [2, 1, 2, 1, 2, 1, 2, 1], // F
 ];
-const PLESSEY_START: [u8; 8] = [3, 2, 3, 2, 1, 4, 3, 2];
-const PLESSEY_TERM: [u8; 9] = [5, 4, 1, 4, 1, 2, 3, 2, 3];
+const PLESSEY_START: [u8; 8] = [2, 1, 2, 1, 1, 2, 2, 1];
+const PLESSEY_TERM: [u8; 9] = [3, 2, 1, 2, 1, 1, 2, 1, 2];
 
 fn plessey_crc_nibbles(digits: &[u8]) -> (u8, u8) {
     let n_bits = digits.len() * 4;
@@ -1454,6 +1469,24 @@ mod tests {
         };
         assert_eq!(pn_b.len(), 32);
         assert_eq!(pl_b.len(), 32);
+        // Integer-rounded dot pitch at mw=2: round(2.4 * 2) = 5 dots (2.5 modules), total 157px.
+        let BarcodeGeometry::Postal {
+            bars: _,
+            total_width_modules,
+        } = &encode_postnet(
+            &Barcode1DConfig {
+                module_width: 2,
+                ..b1d_cfg(crate::engine::Barcode1DKind::Postnet)
+            },
+            "12345",
+        )
+        .unwrap()
+        .geometry
+        else {
+            panic!("expected Postal");
+        };
+        assert!((pn_b[1].x_modules - pn_b[0].x_modules - 2.5).abs() < 1e-4);
+        assert!((*total_width_modules * 2.0 - 157.0).abs() < 1e-3);
         // Frame bars are always full; every inner data/check bar is inverted.
         assert_eq!(pn_b[0].height, PostalBarHeight::Full);
         assert_eq!(pl_b[0].height, PostalBarHeight::Full);
@@ -1485,6 +1518,19 @@ mod tests {
             plessey_crc_nibbles(&[1, 2, 3, 4]),
             plessey_crc_nibbles(&[1, 2, 3, 4])
         );
+        assert_eq!(plessey_crc_nibbles(&[1, 2, 3, 4, 10, 11]), (13, 1));
+        let pl = encode_plessey(&b1d_cfg(crate::engine::Barcode1DKind::Plessey), "1234AB").unwrap();
+        let BarcodeGeometry::Linear {
+            bars,
+            total_modules,
+            ..
+        } = pl.geometry
+        else {
+            panic!("expected Linear");
+        };
+        // START (12) + 8 nibbles * 12 (96) + TERM (15) = 123 modules (246px at mw=2), 41 bars.
+        assert_eq!(bars.len(), 41);
+        assert_eq!(total_modules as u32, 123);
         assert!(encode_plessey(&b1d_cfg(crate::engine::Barcode1DKind::Plessey), "1A2F").is_ok());
         assert!(encode_plessey(&b1d_cfg(crate::engine::Barcode1DKind::Plessey), "12G").is_err());
 
@@ -1521,17 +1567,32 @@ mod tests {
 
     #[test]
     fn industrial_and_standard_2of5_encode() {
-        let ind = encode_industrial_2of5(
-            &b1d_cfg(crate::engine::Barcode1DKind::Industrial2of5),
-            "12345",
-        )
-        .unwrap();
-        let std25 = encode_standard_2of5(
-            &b1d_cfg(crate::engine::Barcode1DKind::Standard2of5),
-            "12345",
-        )
-        .unwrap();
-        assert!(matches!(ind.geometry, BarcodeGeometry::Linear { .. }));
-        assert!(matches!(std25.geometry, BarcodeGeometry::Linear { .. }));
+        let mut cfg_i = b1d_cfg(crate::engine::Barcode1DKind::Industrial2of5);
+        cfg_i.ratio = 2.0;
+        let mut cfg_s = b1d_cfg(crate::engine::Barcode1DKind::Standard2of5);
+        cfg_s.ratio = 2.0;
+        let ind = encode_industrial_2of5(&cfg_i, "123456").unwrap();
+        let std25 = encode_standard_2of5(&cfg_s, "123456").unwrap();
+        let (
+            BarcodeGeometry::Linear {
+                bars: ind_bars,
+                total_modules: ind_w,
+                ..
+            },
+            BarcodeGeometry::Linear {
+                bars: std_bars,
+                total_modules: std_w,
+                ..
+            },
+        ) = (ind.geometry, std25.geometry)
+        else {
+            panic!("expected Linear");
+        };
+        // Industrial 2 of 5: 36 bars, 87 modules (174px at mw=2).
+        assert_eq!(ind_bars.len(), 36);
+        assert_eq!(ind_w as u32, 87);
+        // Standard 2 of 5 (^BJ): 34 bars, 80 modules (160px at mw=2).
+        assert_eq!(std_bars.len(), 34);
+        assert_eq!(std_w as u32, 80);
     }
 }

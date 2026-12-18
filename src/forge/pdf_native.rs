@@ -694,6 +694,17 @@ impl PdfNativeBackend {
         }
     }
 
+    /// Anchors bars at `^FO.x` for `'R'` (90° CW) so HRI below the bars sits to
+    /// the left of `x`, matching Labelary's `^BCR` placement.
+    #[inline]
+    fn barcode_anchor_x(x: u32, orientation: char, bars_ly: f64, total_h: f64, bars_h: f64) -> f64 {
+        if orientation == 'R' {
+            x as f64 - (total_h - (bars_ly + bars_h)).max(0.0)
+        } else {
+            x as f64
+        }
+    }
+
     /// Computes vertical HRI layout inside local unrotated coordinates.
     ///
     /// Returns `(bars_ly, text_ly, total_h, metrics)` where `metrics` is
@@ -712,9 +723,15 @@ impl PdfNativeBackend {
         if spec.text.is_empty() {
             return (0.0, 0.0, sym_h, None);
         }
-        let metrics @ (_, text_h, _, gap) =
+        let (font_char, text_h, text_w, base_gap) =
             crate::engine::font::interpretation_metrics(module_width.max(1));
+        let gap = if spec.split_segments.is_some() {
+            base_gap.min(4)
+        } else {
+            base_gap
+        };
         let band = (text_h.saturating_add(gap)) as f64;
+        let metrics = (font_char, text_h, text_w, gap);
         if spec.above {
             (band, 0.0, sym_h + band, Some(metrics))
         } else {
@@ -815,6 +832,7 @@ impl PdfNativeBackend {
         let bh = bar_height.max(1.0);
         let sym_w = (total_modules * mw).max(1.0);
         let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, bh);
+        let anchor_x = Self::barcode_anchor_x(x, orientation, bars_ly, total_h, bh);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h.ceil() as u32, sym_w.ceil() as u32)
         } else {
@@ -823,7 +841,11 @@ impl PdfNativeBackend {
         Self::validate_barcode_bounds(x, y, draw_w.max(1), draw_h.max(1))?;
 
         let guard_ext = if guard_extend && hri.is_some_and(|h| !h.above) {
-            (mw * 5.0).min(hri_metrics.map_or(0.0, |(_, th, _, gap)| (th + gap) as f64))
+            let ext_mod = hri
+                .and_then(|h| h.split_segments.as_ref())
+                .map_or(6.0, |s| s.guard_ext_modules as f64);
+            ((ext_mod * mw).round() + 1.0)
+                .min(hri_metrics.map_or(0.0, |(_, th, _, gap)| (th + gap) as f64))
         } else {
             0.0
         };
@@ -842,7 +864,7 @@ impl PdfNativeBackend {
             };
             let (rx, ry, rw, rh) = Self::transform_rect(
                 orientation,
-                x as f64,
+                anchor_x,
                 y as f64,
                 bar.x as f64 * mw,
                 bars_ly,
@@ -860,7 +882,7 @@ impl PdfNativeBackend {
 
         if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
             self.draw_hri_spec(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 mw,
@@ -869,7 +891,6 @@ impl PdfNativeBackend {
                 text_ly,
                 spec,
                 metrics,
-                Some(bars),
                 reverse_print,
             )?;
         }
@@ -899,6 +920,7 @@ impl PdfNativeBackend {
         let short_h = (bh * POSTAL_SHORT_RATIO).round().max(1.0);
         let sym_w = (total_width_modules * mw).max(1.0);
         let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, bh);
+        let anchor_x = Self::barcode_anchor_x(x, orientation, bars_ly, total_h, bh);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h.ceil() as u32, sym_w.ceil() as u32)
         } else {
@@ -920,7 +942,7 @@ impl PdfNativeBackend {
             let local_y = bars_ly + (bh - h);
             let (rx, ry, rw, rh) = Self::transform_rect(
                 orientation,
-                x as f64,
+                anchor_x,
                 y as f64,
                 bar.x_modules as f64 * mw,
                 local_y,
@@ -938,7 +960,7 @@ impl PdfNativeBackend {
 
         if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
             self.draw_hri_spec(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 mw,
@@ -947,7 +969,6 @@ impl PdfNativeBackend {
                 text_ly,
                 spec,
                 metrics,
-                None,
                 reverse_print,
             )?;
         }
@@ -974,6 +995,7 @@ impl PdfNativeBackend {
         let sym_w = (grid.width as f64 * cw).max(1.0);
         let sym_h = (grid.height as f64 * ch).max(1.0);
         let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, sym_h);
+        let anchor_x = Self::barcode_anchor_x(x, orientation, bars_ly, total_h, sym_h);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h.ceil() as u32, sym_w.ceil() as u32)
         } else {
@@ -994,7 +1016,7 @@ impl PdfNativeBackend {
                 let rw = len as f64 * cw;
                 let (rx, ry, pw, ph) = Self::transform_rect(
                     orientation,
-                    x as f64,
+                    anchor_x,
                     y as f64,
                     lx,
                     ly,
@@ -1013,7 +1035,7 @@ impl PdfNativeBackend {
 
         if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
             self.draw_hri_spec(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 cw,
@@ -1022,7 +1044,6 @@ impl PdfNativeBackend {
                 text_ly,
                 spec,
                 metrics,
-                None,
                 reverse_print,
             )?;
         }
@@ -1054,6 +1075,7 @@ impl PdfNativeBackend {
             .fold(0.0f64, f64::max)
             .max(1.0);
         let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, sym_h);
+        let anchor_x = Self::barcode_anchor_x(x, orientation, bars_ly, total_h, sym_h);
         let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
             (total_h.ceil() as u32, sym_w.ceil() as u32)
         } else {
@@ -1073,7 +1095,7 @@ impl PdfNativeBackend {
             for bar in &row.bars {
                 let (rx, ry, pw, ph) = Self::transform_rect(
                     orientation,
-                    x as f64,
+                    anchor_x,
                     y as f64,
                     bar.x as f64 * unit,
                     ly,
@@ -1092,7 +1114,7 @@ impl PdfNativeBackend {
 
         if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
             self.draw_hri_spec(
-                x,
+                anchor_x,
                 y,
                 orientation,
                 unit,
@@ -1101,7 +1123,6 @@ impl PdfNativeBackend {
                 text_ly,
                 spec,
                 metrics,
-                None,
                 reverse_print,
             )?;
         }
@@ -1186,34 +1207,11 @@ impl PdfNativeBackend {
         Ok(())
     }
 
-    /// Computes EAN/UPC data group spans `(left_start, left_end, right_start, right_end)`
-    /// in dot coordinates directly from `BarKind::Guard` bars.
-    fn ean_upc_group_spans(bars: &[LinearBar], total_modules: f64) -> (f64, f64, f64, f64) {
-        let first_normal = bars.iter().position(|b| b.kind == BarKind::Normal);
-        let last_normal = bars.iter().rposition(|b| b.kind == BarKind::Normal);
-        let (Some(fn_idx), Some(ln_idx)) = (first_normal, last_normal) else {
-            return (0.0, total_modules * 0.5, total_modules * 0.5, total_modules);
-        };
-        let left_start = bars[fn_idx].x as f64;
-        let right_end = (bars[ln_idx].x + bars[ln_idx].width) as f64;
-        let center_guards: Vec<&LinearBar> = bars[fn_idx..=ln_idx]
-            .iter()
-            .filter(|b| b.kind == BarKind::Guard)
-            .collect();
-        if let (Some(first_c), Some(last_c)) = (center_guards.first(), center_guards.last()) {
-            let left_end = first_c.x as f64;
-            let right_start = (last_c.x + last_c.width) as f64;
-            (left_start, left_end, right_start, right_end)
-        } else {
-            (left_start, right_end, right_end, right_end)
-        }
-    }
-
     /// Emits a rotated HRI text segment transformed from local barcode coordinates.
     #[allow(clippy::too_many_arguments)]
     fn emit_hri_segment(
         &mut self,
-        x: u32,
+        x: f64,
         y: u32,
         orientation: char,
         local_x: f64,
@@ -1232,7 +1230,7 @@ impl PdfNativeBackend {
         let seg_w = self.get_text_width(text, font_char, Some(text_h), Some(text_w)) as f64;
         let (tx, ty, _, _) = Self::transform_rect(
             orientation,
-            x as f64,
+            x,
             y as f64,
             local_x,
             local_y,
@@ -1261,7 +1259,7 @@ impl PdfNativeBackend {
     #[allow(clippy::too_many_arguments)]
     fn draw_hri_spec(
         &mut self,
-        x: u32,
+        x: f64,
         y: u32,
         orientation: char,
         module_width: f64,
@@ -1270,7 +1268,6 @@ impl PdfNativeBackend {
         text_ly: f64,
         spec: &HriSpec,
         metrics: (char, u32, u32, u32),
-        bars: Option<&[LinearBar]>,
         reverse_print: bool,
     ) -> ZplResult<()> {
         let (font_char, text_h, text_w, _) = metrics;
@@ -1281,7 +1278,7 @@ impl PdfNativeBackend {
         };
 
         if !spec.above
-            && let (Some(split), Some(bar_slice)) = (spec.split_segments.as_ref(), bars)
+            && let Some(split) = spec.split_segments.as_ref()
         {
             self.draw_split_hri(
                 x,
@@ -1295,7 +1292,6 @@ impl PdfNativeBackend {
                 text_h,
                 text_w,
                 split,
-                bar_slice,
                 reverse_print,
             )?;
             return Ok(());
@@ -1319,11 +1315,12 @@ impl PdfNativeBackend {
         )
     }
 
-    /// Positions split EAN/UPC guard and group digits relative to the guard bars.
+    /// Positions split EAN/UPC guard and group digits using exact [`HriSplit`]
+    /// module coordinates.
     #[allow(clippy::too_many_arguments)]
     fn draw_split_hri(
         &mut self,
-        x: u32,
+        x: f64,
         y: u32,
         orientation: char,
         module_width: f64,
@@ -1334,20 +1331,18 @@ impl PdfNativeBackend {
         text_h: u32,
         text_w: u32,
         split: &HriSplit,
-        bars: &[LinearBar],
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let total_modules = sym_w / module_width;
-        let (ls, le, rs, re) = Self::ean_upc_group_spans(bars, total_modules);
-        let pad = (module_width * 1.5).max(2.0);
-
         if let Some(lg) = &split.left_guard {
             let w = self.get_text_width(lg, font_char, Some(text_h), Some(text_w)) as f64;
+            // Font A carries a 1*mw trailing cell gap and -0.5*mw x_offset;
+            // compensate so the glyph's ink right edge lands on left_guard_x_mod.
+            let lx = split.left_guard_x_mod as f64 * module_width - w + 1.5 * module_width;
             self.emit_hri_segment(
                 x,
                 y,
                 orientation,
-                -(w + pad),
+                lx,
                 text_ly,
                 sym_w,
                 total_h,
@@ -1359,11 +1354,12 @@ impl PdfNativeBackend {
             )?;
         }
         if !split.left_group.is_empty() {
-            let span_start = ls * module_width;
-            let span_w = (le - ls) * module_width;
+            let (ls, le) = split.left_group_range;
+            let span_start = ls as f64 * module_width;
+            let span_w = (le - ls) as f64 * module_width;
             let w = self.get_text_width(&split.left_group, font_char, Some(text_h), Some(text_w))
                 as f64;
-            let lx = span_start + ((span_w - w) / 2.0).max(0.0);
+            let lx = span_start + (span_w - w) * 0.5;
             self.emit_hri_segment(
                 x,
                 y,
@@ -1379,12 +1375,14 @@ impl PdfNativeBackend {
                 reverse_print,
             )?;
         }
-        if !split.right_group.is_empty() {
-            let span_start = rs * module_width;
-            let span_w = (re - rs) * module_width;
+        if !split.right_group.is_empty()
+            && let Some((rs, re)) = split.right_group_range
+        {
+            let span_start = rs as f64 * module_width;
+            let span_w = (re - rs) as f64 * module_width;
             let w = self.get_text_width(&split.right_group, font_char, Some(text_h), Some(text_w))
                 as f64;
-            let lx = span_start + ((span_w - w) / 2.0).max(0.0);
+            let lx = span_start + (span_w - w) * 0.5;
             self.emit_hri_segment(
                 x,
                 y,
@@ -1400,12 +1398,13 @@ impl PdfNativeBackend {
                 reverse_print,
             )?;
         }
-        if let Some(rg) = &split.right_guard {
+        if let (Some(rg), Some(r_mod)) = (&split.right_guard, split.right_guard_x_mod) {
+            let lx = r_mod as f64 * module_width - 0.5 * module_width;
             self.emit_hri_segment(
                 x,
                 y,
                 orientation,
-                sym_w + pad,
+                lx,
                 text_ly,
                 sym_w,
                 total_h,
@@ -1543,6 +1542,7 @@ impl ZplForgeBackend for PdfNativeBackend {
         let em_x_pt = layout.em_x as f64 * scale;
         let em_y_pt = layout.em_y as f64 * scale;
         // Distance from the character-cell top to the baseline, in dots.
+        let x_off_dots = layout.x_offset as f64;
         let baseline_dots = layout.baseline as f64;
         let h_dots = layout.cell_h as f64;
         let x = x as f64;
@@ -1564,14 +1564,14 @@ impl ZplForgeBackend for PdfNativeBackend {
                 em_y_pt,
                 0.0,
                 (x + h_dots - baseline_dots) * scale,
-                height_pt - y * scale,
+                height_pt - (y + x_off_dots) * scale,
             ],
             'I' => [
                 -em_x_pt,
                 0.0,
                 0.0,
                 -em_y_pt,
-                (x + tw_dots) * scale,
+                (x + tw_dots - x_off_dots) * scale,
                 height_pt - (y + h_dots - baseline_dots) * scale,
             ],
             'B' => [
@@ -1580,14 +1580,14 @@ impl ZplForgeBackend for PdfNativeBackend {
                 -em_y_pt,
                 0.0,
                 (x + baseline_dots) * scale,
-                height_pt - (y + tw_dots) * scale,
+                height_pt - (y + tw_dots - x_off_dots) * scale,
             ],
             _ => [
                 em_x_pt,
                 0.0,
                 0.0,
                 em_y_pt,
-                x * scale,
+                (x + x_off_dots) * scale,
                 height_pt - (y + baseline_dots) * scale,
             ],
         };
@@ -1677,7 +1677,10 @@ impl ZplForgeBackend for PdfNativeBackend {
         self.push_rounded_rect_path(bx, by, bw, bh, br);
         if has_inner {
             let tp = self.d2pt(t);
-            let inner_r = self.d2pt((r_dots - t).max(0.0));
+            // Match Labelary: outer and inner cutouts both apply the same rounding
+            // fraction to their own half-minimum dimension.
+            let inner_r =
+                self.d2pt((rounding.min(8) as f64 / 8.0) * ((w - t * 2.0).min(h - t * 2.0) / 2.0));
             self.push_rounded_rect_path(bx + tp, by + tp, bw - tp * 2.0, bh - tp * 2.0, inner_r);
             // Even-odd fill leaves the interior transparent.
             self.emit_op("f*");
@@ -2372,21 +2375,22 @@ impl ZplForgeBackend for PdfNativeBackend {
         reverse_print: bool,
     ) -> ZplResult<()> {
         let mw = cfg.module_width.max(1);
-        let rh = cfg.row_height.max(1);
         let mut h = ParamsHash::new();
         h.write_char(cfg.orientation);
         h.write_char(cfg.interpretation_line);
         h.write_char(cfg.mode);
         let key = CacheKey::new(CACHE_CODE49, h.finish(), data);
         let encoded = get_or_encode(key, || barcodes::encode_code49(&cfg, data))?;
+        // bwipp emits Code 49 as a BitGrid with rowheight=8 and sepheight=1
+        // already baked into grid rows; scale uniformly by module_width.
         self.render_encoded_barcode(
             &encoded,
             x,
             y,
             cfg.orientation,
             mw as f64,
-            rh as f64,
-            rh as f64,
+            mw as f64,
+            mw as f64,
             reverse_print,
         )
     }
@@ -2462,17 +2466,19 @@ impl ZplForgeBackend for PdfNativeBackend {
 
         let w = max(width, 1) as f64;
         let h = max(height, 1) as f64;
-        let t = (max(thickness, 1) as f64).min(w);
+        let t = max(thickness, 1) as f64;
         let x = x as f64;
         let y = y as f64;
 
-        // Filled parallelogram with horizontal thickness `t`.
+        // Filled parallelogram matching Labelary/Java2D ^GD:
+        // 'L' runs from (x, y)..(x + t, y) to (x + w, y + h)..(x + w + t, y + h),
+        // 'R' runs from (x, y + h)..(x + t, y + h) to (x + w, y)..(x + w + t, y).
         let pts: [(f64, f64); 4] = if diagonal_orientation == 'L' {
             // '\' top-left → bottom-right
-            [(x, y), (x + t, y), (x + w, y + h), (x + w - t, y + h)]
+            [(x, y), (x + t, y), (x + w + t, y + h), (x + w, y + h)]
         } else {
             // '/' bottom-left → top-right
-            [(x, y + h), (x + t, y + h), (x + w, y), (x + w - t, y)]
+            [(x, y + h), (x + t, y + h), (x + w + t, y), (x + w, y)]
         };
 
         self.save_state();
@@ -3021,11 +3027,26 @@ mod tests {
         let expected_bar_top_pdf = b.height_pt - b.d2pt(50.0 + 24.0);
         assert!((bar_top_pdf - expected_bar_top_pdf).abs() < 0.05);
 
-        // Orientation 'R': Tm must be rotated 90° CW ([0, -em_x, em_y, 0, ...]).
+        // Orientation 'R': Tm must be rotated 90° CW ([0, -em_x, em_y, 0, ...]),
+        // bars anchored at ^FO.x (x=40) with HRI placed to the left.
         let mut br = new_pdf(400, 400);
-        br.draw_code128(20, 20, 'R', 40, 2, 'Y', 'N', 'N', 'N', "AB12", false)
+        br.draw_code128(40, 20, 'R', 40, 2, 'Y', 'N', 'N', 'N', "AB12", false)
             .unwrap();
         let sr = String::from_utf8_lossy(&br.content);
+        let re_r: Vec<f64> = sr
+            .lines()
+            .find_map(|l| l.strip_suffix(" re"))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let expected_bar_left_pt = br.d2pt(40.0);
+        assert!(
+            (re_r[0] - expected_bar_left_pt).abs() < 0.05,
+            "expected 'R' bars anchored at x=40, got {} vs {}",
+            re_r[0],
+            expected_bar_left_pt
+        );
         let tm_r: Vec<f64> = sr
             .lines()
             .find_map(|l| l.strip_suffix(" Tm"))
@@ -3037,6 +3058,7 @@ mod tests {
         assert!(tm_r[1] < 0.0);
         assert!(tm_r[2] > 0.0);
         assert_eq!(tm_r[3], 0.0);
+        assert!(tm_r[4] < expected_bar_left_pt);
 
         // Orientation 'B': Tm must be rotated 270° CW ([0, em_x, -em_y, 0, ...]).
         let mut bb = new_pdf(400, 400);
@@ -3126,7 +3148,7 @@ mod tests {
         let s = String::from_utf8_lossy(&b.content);
         // Should emit 3 split HRI TJ operators (left guard, left group, right group).
         assert_eq!(s.matches(" TJ\n").count(), 3);
-        // Guard bars must be taller than normal bars (60 dots + 10 dot guard ext = 70 dots).
+        // Guard bars must be taller than normal bars (60 dots + 13 dot guard ext = 73 dots).
         let heights: Vec<f64> = s
             .lines()
             .filter_map(|l| l.strip_suffix(" re"))
@@ -3135,7 +3157,7 @@ mod tests {
         let min_h = heights.iter().copied().fold(f64::INFINITY, f64::min);
         let max_h = heights.iter().copied().fold(0.0_f64, f64::max);
         assert!((min_h - b.d2pt(60.0)).abs() < 0.05);
-        assert!((max_h - b.d2pt(70.0)).abs() < 0.05);
+        assert!((max_h - b.d2pt(73.0)).abs() < 0.05);
     }
 
     fn font_dict_for(doc: &Document) -> &lopdf::Dictionary {

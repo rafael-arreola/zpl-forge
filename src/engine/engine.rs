@@ -750,10 +750,16 @@ impl ZplEngine {
                         |s: &str| measure_text_dots(font_manager, *font, *height, *width, s);
                     let cont_width = b.width.saturating_sub(b.indent);
                     let lines = wrap_text_block(&resolved, b.width, cont_width, measure);
-                    let n_lines = lines.len().min(b.max_lines.max(1) as usize);
+                    let max_lines = b.max_lines.max(1) as usize;
+                    let n_lines = lines.len().min(max_lines);
 
                     let line_advance = (i64::from(cell_h) + i64::from(b.line_spacing)).max(1);
                     let block_span = (n_lines.saturating_sub(1) as i64)
+                        .checked_mul(line_advance)
+                        .ok_or_else(|| {
+                            ZplError::InstructionError("Text block span overflow".into())
+                        })?;
+                    let max_block_span = (max_lines.saturating_sub(1) as i64)
                         .checked_mul(line_advance)
                         .ok_or_else(|| {
                             ZplError::InstructionError("Text block span overflow".into())
@@ -770,7 +776,8 @@ impl ZplEngine {
 
                     let rotated_offset = |jx: i64, lw: i64, ly: i64| -> (i64, i64) {
                         match orientation {
-                            'R' => (block_span - ly, jx),
+                            // Labelary/Zebra anchors ^FB with 'R' to max_lines rather than actual line count.
+                            'R' => (max_block_span - ly, jx),
                             'I' => (i64::from(b.width) - jx - lw, block_span - ly),
                             'B' => (ly, i64::from(b.width) - jx - lw),
                             _ => (jx, ly),
@@ -822,12 +829,12 @@ impl ZplEngine {
                             }
                         }
 
-                        let jx = indent
-                            + match b.justification {
-                                'C' => (avail - lw).max(0) / 2,
-                                'R' => (avail - lw).max(0),
-                                _ => 0,
-                            };
+                        let jx = match b.justification {
+                            // Labelary centers continuation lines across full block width without +indent.
+                            'C' => (i64::from(b.width) - lw).max(0) / 2,
+                            'R' => indent + (avail - lw).max(0),
+                            _ => indent,
+                        };
                         let (dx, dy) = rotated_offset(jx, lw, ly);
                         backend.draw_text(
                             coordinate(base_x, dx)?,

@@ -836,7 +836,8 @@ impl<'a> ZplInstructionBuilder<'a> {
                     // ZPL II `^BQ` does not inherit `^BY` module width.
                     self.state.metrics.thickness = magnification.unwrap_or(2);
                     self.state.attributes.error_correction = *error_correction;
-                    self.state.params.mask = mask.unwrap_or(7);
+                    // Preserve omitted `^BQ` mask as `u32::MAX` (auto-select optimal ISO mask).
+                    self.state.params.mask = mask.unwrap_or(u32::MAX);
                     self.state.instruction_type = Some(state::ZplInstructionType::QRCode);
                 }
 
@@ -954,16 +955,32 @@ impl<'a> ZplInstructionBuilder<'a> {
                                 });
                             }
                             state::ZplInstructionType::GraphicCircle => {
-                                instructions.push(common::ZplInstruction::GraphicCircle {
-                                    x,
-                                    y,
-                                    radius: self.state.metrics.width / 2,
-                                    thickness: self.state.metrics.thickness,
-                                    color: self.state.attributes.line_color.unwrap_or('B'),
-                                    custom_color: current_line_rgb,
-                                    reverse_print,
-                                    condition,
-                                });
+                                let diameter = self.state.metrics.width;
+                                if diameter.is_multiple_of(2) {
+                                    instructions.push(common::ZplInstruction::GraphicCircle {
+                                        x,
+                                        y,
+                                        radius: diameter / 2,
+                                        thickness: self.state.metrics.thickness,
+                                        color: self.state.attributes.line_color.unwrap_or('B'),
+                                        custom_color: current_line_rgb,
+                                        reverse_print,
+                                        condition,
+                                    });
+                                } else {
+                                    // Preserve exact odd diameters (radius * 2 would truncate).
+                                    instructions.push(common::ZplInstruction::GraphicEllipse {
+                                        x,
+                                        y,
+                                        width: diameter,
+                                        height: diameter,
+                                        thickness: self.state.metrics.thickness,
+                                        color: self.state.attributes.line_color.unwrap_or('B'),
+                                        custom_color: current_line_rgb,
+                                        reverse_print,
+                                        condition,
+                                    });
+                                }
                             }
                             state::ZplInstructionType::GraphicEllipse => {
                                 instructions.push(common::ZplInstruction::GraphicEllipse {

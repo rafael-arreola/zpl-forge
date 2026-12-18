@@ -148,6 +148,11 @@ impl FontMetrics {
 pub(crate) struct TextLayout {
     /// Rasterization scale for `ab_glyph`/`imageproc`.
     pub px: PxScale,
+    /// Horizontal offset in dots applied to the glyph origin so monospace
+    /// bitmap fonts (A-H) center each glyph inside its `base_w` matrix rather
+    /// than its full `cell_w` advance, matching Zebra/Labelary positioning.
+    #[cfg(any(feature = "png", feature = "pdf"))]
+    pub x_offset: f32,
     /// Distance from the top of the ZPL character cell to the baseline.
     /// Capital letters render from the cell top down to this line.
     #[cfg(any(feature = "png", feature = "pdf"))]
@@ -415,7 +420,7 @@ impl Default for FontManager {
     /// Creates a `FontManager` with high-fidelity, lightweight open-source fonts
     /// registered for their respective identifiers.
     ///
-    /// - TeX Gyre Heros Cn (GUST Font License) is registered for scalable/sans identifiers ('0' to '9').
+    /// - TeX Gyre Heros Cn (GUST Font License) is registered for scalable/sans identifiers ('0' to '9') and proportional bitmap fonts ('P' to 'V').
     /// - Iosevka Term Slab (SIL Open Font License) is registered for monospace/slab identifiers ('A' to 'Z').
     /// - OCR-A is registered for OCR-A identifier ('H').
     /// - OCR-B is registered for OCR-B identifier ('E').
@@ -431,6 +436,7 @@ impl Default for FontManager {
         // Register default fonts for their respective alphanumeric ZPL identifiers
         let _ = current.register_static_font("Iosevka Term Slab", MONO_FONT_BYTES, 'A', 'Z');
         let _ = current.register_static_font("TeX Gyre Heros Cn", SANS_FONT_BYTES, '0', '9');
+        current.assign_font("TeX Gyre Heros Cn", 'P', 'V');
         let _ = current.register_static_font("OCR-A", OCR_A_FONT_BYTES, 'H', 'H');
         let _ = current.register_static_font("OCR-B", OCR_B_FONT_BYTES, 'E', 'E');
 
@@ -518,7 +524,8 @@ impl FontManager {
 
         let h = height.unwrap_or(DEFAULT_FONT_HEIGHT).max(1) as f32;
 
-        let (em_x, em_y, _baseline, _cell_h) = if let Some(cell) = bitmap_cell(font_char) {
+        let (em_x, em_y, _x_offset, _baseline, _cell_h) = if let Some(cell) = bitmap_cell(font_char)
+        {
             // Bitmap fonts magnify a fixed dot matrix by integer factors 1..=10.
             let mag_h = (h / cell.base_h).floor().clamp(1.0, 10.0);
             let mag_w = match width {
@@ -526,14 +533,23 @@ impl FontManager {
                 _ => mag_h,
             };
             let cap_px = cell.baseline * mag_h;
-            let em_y = cap_px * metrics.units_per_em / metrics.cap_height;
-            let em_x = if cell.proportional {
-                em_y * (mag_w / mag_h)
+            let (em_x, em_y, x_offset) = if cell.proportional {
+                // Labelary renders proportional bitmap fonts P-V in the condensed
+                // sans family with em size equal to `cell.base_w` (yielding cap
+                // height ~0.72 * base_w) seated on `cell.baseline`.
+                let em_y = cell.base_w * mag_h;
+                (em_y * (mag_w / mag_h), em_y, 0.0)
             } else {
+                let em_y = cap_px * metrics.units_per_em / metrics.cap_height;
                 let advance_px = cell.cell_w * mag_w;
-                advance_px * metrics.units_per_em / metrics.advance
+                let x_off = -0.5 * (cell.cell_w - cell.base_w) * mag_w;
+                (
+                    advance_px * metrics.units_per_em / metrics.advance,
+                    em_y,
+                    x_off,
+                )
             };
-            (em_x, em_y, cap_px, cell.base_h * mag_h)
+            (em_x, em_y, x_offset, cap_px, cell.base_h * mag_h)
         } else {
             // Scalable fonts: caps span SCALABLE_CAP_RATIO of the ^A height.
             let cap_px = SCALABLE_CAP_RATIO * h;
@@ -542,7 +558,7 @@ impl FontManager {
                 Some(w) if w > 0 => em_y * w as f32 / h,
                 _ => em_y,
             };
-            (em_x, em_y, cap_px, h)
+            (em_x, em_y, 0.0, cap_px, h)
         };
 
         // `ab_glyph` resolves a `PxScale` against `height_unscaled`
@@ -563,6 +579,8 @@ impl FontManager {
             font,
             TextLayout {
                 px,
+                #[cfg(any(feature = "png", feature = "pdf"))]
+                x_offset: _x_offset,
                 #[cfg(any(feature = "png", feature = "pdf"))]
                 baseline: _baseline,
                 #[cfg(feature = "pdf")]
@@ -736,6 +754,38 @@ mod tests {
             assert!(cell.proportional);
         }
         assert!(!bitmap_cell('A').unwrap().proportional);
+    }
+
+    #[test]
+    fn proportional_p_through_v_use_condensed_sans_sized_by_base_w() {
+        let fm = FontManager::default();
+        for (ch, bh, bw, base) in [
+            ('P', 20, 18, 16.0),
+            ('Q', 28, 24, 22.0),
+            ('R', 35, 31, 28.0),
+            ('S', 40, 35, 32.0),
+            ('T', 48, 42, 38.0),
+            ('U', 59, 53, 47.0),
+            ('V', 80, 71, 64.0),
+        ] {
+            assert_eq!(fm.resolve_font_name(ch), Some("TeX Gyre Heros Cn"));
+            let (font, layout) = fm.text_layout(ch, Some(bh), Some(bw)).unwrap();
+            let scaled = font.as_scaled(layout.px);
+            let em_y = layout.px.y * font.units_per_em().unwrap() / font.height_unscaled();
+            assert!(
+                (em_y - bw as f32).abs() < 0.01,
+                "font {ch} em_y={em_y} vs {bw}"
+            );
+            #[cfg(any(feature = "png", feature = "pdf"))]
+            assert_eq!(layout.baseline, base);
+            assert!(scaled.h_advance(font.glyph_id('V')) > 0.0);
+        }
+        // Adjacent fixed-width fonts remain unaffected.
+        assert_eq!(fm.resolve_font_name('A'), Some("Iosevka Term Slab"));
+        assert_eq!(fm.resolve_font_name('H'), Some("OCR-A"));
+        assert_eq!(fm.resolve_font_name('E'), Some("OCR-B"));
+        assert_eq!(fm.resolve_font_name('O'), Some("Iosevka Term Slab"));
+        assert_eq!(fm.resolve_font_name('W'), Some("Iosevka Term Slab"));
     }
 
     #[test]

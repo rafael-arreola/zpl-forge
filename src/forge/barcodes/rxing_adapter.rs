@@ -392,6 +392,11 @@ pub fn encode_barcode_1d(cfg: &Barcode1DConfig, data: &str) -> ZplResult<Encoded
                 left_group: digits[1..7].to_string(),
                 right_group: digits[7..13].to_string(),
                 right_guard: None,
+                left_guard_x_mod: -6.5,
+                left_group_range: (3.0, 45.0),
+                right_group_range: Some((50.0, 92.0)),
+                right_guard_x_mod: None,
+                guard_ext_modules: 6.0,
             });
             let hri = cfg
                 .interpretation_line
@@ -418,6 +423,11 @@ pub fn encode_barcode_1d(cfg: &Barcode1DConfig, data: &str) -> ZplResult<Encoded
                 left_group: digits[0..4].to_string(),
                 right_group: digits[4..8].to_string(),
                 right_guard: None,
+                left_guard_x_mod: 0.0,
+                left_group_range: (3.0, 31.0),
+                right_group_range: Some((36.0, 64.0)),
+                right_guard_x_mod: None,
+                guard_ext_modules: 6.0,
             });
             let hri = cfg
                 .interpretation_line
@@ -451,6 +461,11 @@ pub fn encode_barcode_1d(cfg: &Barcode1DConfig, data: &str) -> ZplResult<Encoded
                     left_group: digits[1..6].to_string(),
                     right_group: digits[6..11].to_string(),
                     right_guard: show_check.then(|| digits[11..12].to_string()),
+                    left_guard_x_mod: -6.5,
+                    left_group_range: (10.0, 45.0),
+                    right_group_range: Some((50.0, 85.0)),
+                    right_guard_x_mod: show_check.then_some(97.5),
+                    guard_ext_modules: 6.0,
                 });
                 HriSpec {
                     text,
@@ -498,6 +513,11 @@ pub fn encode_barcode_1d(cfg: &Barcode1DConfig, data: &str) -> ZplResult<Encoded
                     left_group: full8[1..7].to_string(),
                     right_group: String::new(),
                     right_guard: show_check.then(|| full8[7..8].to_string()),
+                    left_guard_x_mod: -6.5,
+                    left_group_range: (3.0, 45.0),
+                    right_group_range: None,
+                    right_guard_x_mod: show_check.then_some(53.5),
+                    guard_ext_modules: 6.0,
                 });
                 HriSpec {
                     text,
@@ -636,11 +656,21 @@ pub fn encode_qrcode(
         'H' => "H",
         _ => "M",
     };
+    let explicit_mask = mask.filter(|&m| m <= 7);
+    #[cfg(feature = "extended-barcodes")]
+    if explicit_mask.is_none()
+        && let Some(grid) = super::extended::encode_qrcode_auto_mask(ec_level, &payload)
+    {
+        return Ok(EncodedBarcode {
+            geometry: BarcodeGeometry::BitGrid(grid),
+            hri: None,
+        });
+    }
     let mut hints = EncodeHints {
         ErrorCorrection: Some(ec_level.to_string()),
         ..Default::default()
     };
-    if let Some(m) = mask.filter(|&m| m <= 7) {
+    if let Some(m) = explicit_mask {
         hints.QrMaskPattern = Some(m.to_string());
     }
     let matrix = rxing_encode(BarcodeFormat::QR_CODE, &payload, hints)?;
@@ -723,12 +753,19 @@ pub fn encode_datamatrix(cfg: &DataMatrixConfig, data: &str) -> ZplResult<Encode
     let esc = cfg.escape_char.unwrap_or('_');
     let (payload, gs1) = translate_datamatrix_escapes(data, esc);
 
+    let explicit_rect =
+        matches!((cfg.columns, cfg.rows), (Some(c), Some(r)) if c > 0 && r > 0 && c != r);
+    let shape = match cfg.aspect_ratio {
+        Some(1) => SymbolShapeHint::FORCE_SQUARE,
+        Some(2) => SymbolShapeHint::FORCE_RECTANGLE,
+        // ZPL II `^BX` defaults parameter `a` (aspect ratio) to 1 (square) unless
+        // explicit rectangular `columns != rows` dimensions were specified.
+        None if explicit_rect => SymbolShapeHint::FORCE_NONE,
+        None => SymbolShapeHint::FORCE_SQUARE,
+        _ => SymbolShapeHint::FORCE_NONE,
+    };
     let mut hints = EncodeHints {
-        DataMatrixShape: Some(match cfg.aspect_ratio {
-            Some(1) => SymbolShapeHint::FORCE_SQUARE,
-            Some(2) => SymbolShapeHint::FORCE_RECTANGLE,
-            _ => SymbolShapeHint::FORCE_NONE,
-        }),
+        DataMatrixShape: Some(shape),
         ..Default::default()
     };
     if gs1 {
@@ -753,26 +790,54 @@ pub fn encode_datamatrix(cfg: &DataMatrixConfig, data: &str) -> ZplResult<Encode
 
 /// Encodes a `^B7` PDF417 barcode into a descaled packed [`BitGrid`].
 pub fn encode_pdf417(cfg: &Pdf417Config, data: &str) -> ZplResult<EncodedBarcode> {
-    let (min_c, max_c) = match cfg.columns.filter(|c| (1..=30).contains(c)) {
-        Some(c) => (c as usize, c as usize),
-        None => (1, 30),
-    };
-    let (min_r, max_r) = match cfg.rows.filter(|r| (3..=90).contains(r)) {
+    let explicit_cols = cfg.columns.filter(|c| (1..=30).contains(c));
+    let explicit_rows = cfg.rows.filter(|r| (3..=90).contains(r));
+
+    #[cfg(feature = "extended-barcodes")]
+    if explicit_rows.is_none()
+        && let Some(grid) = super::extended::encode_pdf417_iso(
+            cfg.security_level.min(8) as u8,
+            explicit_cols,
+            cfg.truncate,
+            data,
+        )
+    {
+        return Ok(EncodedBarcode {
+            geometry: BarcodeGeometry::BitGrid(grid),
+            hri: None,
+        });
+    }
+
+    let (min_r, max_r) = match explicit_rows {
         Some(r) => (r as usize, r as usize),
         None => (3, 90),
     };
 
-    let mut hints = EncodeHints {
-        ErrorCorrection: Some(cfg.security_level.min(8).to_string()),
-        Pdf417Dimensions: Some(Pdf417Dimensions::new(min_c, max_c, min_r, max_r)),
-        ..Default::default()
+    let make_hints = |min_c: usize, max_c: usize| {
+        let mut hints = EncodeHints {
+            ErrorCorrection: Some(cfg.security_level.min(8).to_string()),
+            Pdf417Dimensions: Some(Pdf417Dimensions::new(min_c, max_c, min_r, max_r)),
+            ..Default::default()
+        };
+        if cfg.truncate {
+            hints.Pdf417Compact = Some("true".to_string());
+        }
+        // Auto compaction is `rxing`'s default (do NOT hardcode TEXT compaction).
+        hints
     };
-    if cfg.truncate {
-        hints.Pdf417Compact = Some("true".to_string());
-    }
-    // Auto compaction is `rxing`'s default (do NOT hardcode TEXT compaction).
 
-    let matrix = rxing_encode(BarcodeFormat::PDF_417, data, hints)?;
+    let matrix = match (explicit_cols, explicit_rows) {
+        (Some(c), _) => rxing_encode(
+            BarcodeFormat::PDF_417,
+            data,
+            make_hints(c as usize, c as usize),
+        )?,
+        // Match Zebra/Labelary default: prefer 1 data column when neither columns nor rows
+        // are specified, expanding to 2..=30 only if 1 column fails or exceeds 90 rows.
+        (None, None) => rxing_encode(BarcodeFormat::PDF_417, data, make_hints(1, 1))
+            .or_else(|_| rxing_encode(BarcodeFormat::PDF_417, data, make_hints(2, 30)))?,
+        (None, Some(_)) => rxing_encode(BarcodeFormat::PDF_417, data, make_hints(1, 30))?,
+    };
     Ok(EncodedBarcode {
         geometry: BarcodeGeometry::BitGrid(bitmatrix_to_grid(&matrix, PDF417_ROW_SCALE)),
         hri: None,
@@ -785,8 +850,16 @@ pub fn encode_aztec(cfg: &AztecConfig<'_>, data: &str) -> ZplResult<EncodedBarco
     match cfg.ecc_percent {
         0 => {} // default 23%
         1..=99 => hints.ErrorCorrection = Some(cfg.ecc_percent.to_string()),
-        101..=104 => hints.AztecLayers = Some(-(cfg.ecc_percent as i32 - 100)),
-        201..=232 => hints.AztecLayers = Some(cfg.ecc_percent as i32 - 200),
+        101..=104 => {
+            hints.AztecLayers = Some(-(cfg.ecc_percent as i32 - 100));
+            // Explicit layer count in ZPL fills remaining codewords with ECC rather than
+            // rejecting data that falls below rxing's default 33% capacity check.
+            hints.ErrorCorrection = Some("0".to_string());
+        }
+        201..=232 => {
+            hints.AztecLayers = Some(cfg.ecc_percent as i32 - 200);
+            hints.ErrorCorrection = Some("0".to_string());
+        }
         _ => {}
     }
 
@@ -865,6 +938,11 @@ mod tests {
         assert!(bars.iter().any(|b| b.kind == BarKind::Guard));
         let split = ean13.hri.unwrap().split_segments.unwrap();
         assert_eq!(split.left_guard.as_deref(), Some("5"));
+        assert_eq!(split.left_guard_x_mod, -6.5);
+        assert_eq!(split.left_group_range, (3.0, 45.0));
+        assert_eq!(split.right_group_range, Some((50.0, 92.0)));
+        assert_eq!(split.right_guard_x_mod, None);
+        assert_eq!(split.guard_ext_modules, 6.0);
         assert_eq!(split.left_group.len(), 6);
         assert_eq!(split.right_group.len(), 6);
 
@@ -872,10 +950,18 @@ mod tests {
         let split8 = ean8.hri.unwrap().split_segments.unwrap();
         assert_eq!(split8.left_group.len(), 4);
         assert_eq!(split8.right_group.len(), 4);
+        assert_eq!(split8.left_group_range, (3.0, 31.0));
+        assert_eq!(split8.right_group_range, Some((36.0, 64.0)));
+        assert_eq!(split8.guard_ext_modules, 6.0);
 
         let upca = encode_barcode_1d(&b1d(Barcode1DKind::UpcA), "03600029145").unwrap();
         let split_a = upca.hri.unwrap().split_segments.unwrap();
         assert_eq!(split_a.left_guard.as_deref(), Some("0"));
+        assert_eq!(split_a.left_guard_x_mod, -6.5);
+        assert_eq!(split_a.left_group_range, (10.0, 45.0));
+        assert_eq!(split_a.right_group_range, Some((50.0, 85.0)));
+        assert_eq!(split_a.right_guard_x_mod, Some(97.5));
+        assert_eq!(split_a.guard_ext_modules, 6.0);
         assert_eq!(split_a.left_group.len(), 5);
         assert_eq!(split_a.right_group.len(), 5);
         assert_eq!(split_a.right_guard.as_deref(), Some("2"));
@@ -884,6 +970,11 @@ mod tests {
         let upce = encode_barcode_1d(&b1d(Barcode1DKind::UpcE), "1234500009").unwrap();
         let split_e = upce.hri.unwrap().split_segments.unwrap();
         assert_eq!(split_e.left_guard.as_deref(), Some("0"));
+        assert_eq!(split_e.left_guard_x_mod, -6.5);
+        assert_eq!(split_e.left_group_range, (3.0, 45.0));
+        assert_eq!(split_e.right_group_range, None);
+        assert_eq!(split_e.right_guard_x_mod, Some(53.5));
+        assert_eq!(split_e.guard_ext_modules, 6.0);
         assert_eq!(split_e.left_group, "123459");
         assert!(split_e.right_guard.is_some());
     }
@@ -1000,5 +1091,82 @@ mod tests {
             panic!("expected BitGrid");
         };
         assert!(gf.width > gc.width);
+
+        // Labelary parity: ecc=201 encodes FULL-AZTEC-DATA in Full Layer 1 (19x19).
+        let full_l1 = encode_aztec(
+            &AztecConfig {
+                orientation: 'N',
+                magnification: 5,
+                extended_channel: false,
+                ecc_percent: 201,
+                menu_symbol: false,
+                symbols_count: 1,
+                id_field: None,
+            },
+            "FULL-AZTEC-DATA",
+        )
+        .unwrap();
+        let BarcodeGeometry::BitGrid(gl1) = full_l1.geometry else {
+            panic!("expected BitGrid");
+        };
+        assert_eq!((gl1.width, gl1.height), (19, 19));
+    }
+
+    #[test]
+    fn labelary_parity_defaults_qr_dm_pdf417() {
+        // Data Matrix default aspect_ratio: None -> FORCE_SQUARE (18x18 on ZPL-FORGE-DATAMATRIX)
+        let dm = encode_datamatrix(
+            &DataMatrixConfig {
+                orientation: 'N',
+                module_size: 8,
+                quality: 200,
+                columns: None,
+                rows: None,
+                format_id: None,
+                escape_char: None,
+                aspect_ratio: None,
+            },
+            "ZPL-FORGE-DATAMATRIX",
+        )
+        .unwrap();
+        let BarcodeGeometry::BitGrid(dm_grid) = dm.geometry else {
+            panic!("expected BitGrid");
+        };
+        assert_eq!((dm_grid.width, dm_grid.height), (18, 18));
+
+        // QR Code omitted mask selects ISO-optimal mask 5 on QA,https://zplforge.dev
+        #[cfg(feature = "extended-barcodes")]
+        {
+            let qr_auto = encode_qrcode('Q', 2, 6, None, "QA,https://zplforge.dev").unwrap();
+            let qr_m5 = encode_qrcode('Q', 2, 6, Some(5), "QA,https://zplforge.dev").unwrap();
+            let (BarcodeGeometry::BitGrid(ga), BarcodeGeometry::BitGrid(g5)) =
+                (qr_auto.geometry, qr_m5.geometry)
+            else {
+                panic!("expected BitGrid");
+            };
+            assert_eq!((ga.width, ga.height), (25, 25));
+            assert_eq!(ga, g5);
+        }
+
+        // PDF417 omitted columns/rows defaults to 1 data column (86 modules wide)
+        let pdf = encode_pdf417(
+            &Pdf417Config {
+                orientation: 'N',
+                row_height: 10,
+                module_width: 2,
+                security_level: 0,
+                columns: None,
+                rows: None,
+                truncate: false,
+            },
+            "ZPL-FORGE-PDF417-2D-BARCODE",
+        )
+        .unwrap();
+        let BarcodeGeometry::BitGrid(pg) = pdf.geometry else {
+            panic!("expected BitGrid");
+        };
+        assert_eq!(pg.width, 86);
+        #[cfg(feature = "extended-barcodes")]
+        assert_eq!(pg.height, 19);
     }
 }
