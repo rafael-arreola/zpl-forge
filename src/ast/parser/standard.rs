@@ -677,24 +677,73 @@ pub fn cmd_b9(input: Span) -> Res<cmd::Command> {
     ))
 }
 
-/// ^BB - Codabar Barcode (`^BBo,h,f,g,e,k,l`)
-/// Trailing `k,l` start/stop parameters are accepted cleanly.
+/// ^BB - CODABLOCK Barcode (`^BBo,h,s,c,r,m`)
 pub fn cmd_bb(input: Span) -> Res<cmd::Command> {
     let (input, _) = cmd_prefix("^BB").parse(input)?;
     let (rest, args) = cut(take_cmd_args).parse(input)?;
     let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
     let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, security) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, columns) = param(parse_u32).parse(args_input)?;
+    let (args_input, rows) = param(parse_u32).parse(args_input)?;
+    let (args_input, mode) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Codablock {
+            orientation,
+            height,
+            security,
+            columns,
+            rows,
+            mode,
+        },
+    ))
+}
+
+/// ^BK - ANSI Codabar Barcode (`^BKo,e,h,f,g,k,l`)
+pub fn cmd_bk(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BK").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, check_digit) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
     let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
     let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, start_char) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, stop_char) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Codabar {
+            orientation,
+            check_digit,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            start_char,
+            stop_char,
+        },
+    ))
+}
+
+/// ^B1 - Code 11 Barcode (`^B1o,e,h,f,g`)
+pub fn cmd_b1(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^B1").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
     let (args_input, check_digit) = param(parse_char_upper).parse(args_input)?;
-    let (args_input, _start_char) = param(parse_char_upper).parse(args_input)?;
-    let (args_input, _stop_char) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
     finish_args(args_input)?;
 
     Ok((
         rest,
         cmd::Command::Barcode1D {
-            kind: Barcode1DKind::Codabar,
+            kind: Barcode1DKind::Code11,
             orientation,
             height,
             interpretation_line,
@@ -704,8 +753,187 @@ pub fn cmd_bb(input: Span) -> Res<cmd::Command> {
     ))
 }
 
-/// ^BM - MSI Barcode (`^BMo,c,h,f,g,e`)
-/// Accepts optional 6th parameter `e` (print check digit in interpretation line).
+/// ^B4 - Code 49 Barcode (`^B4o,h,f,m`)
+pub fn cmd_b4(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^B4").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, mode) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Code49 {
+            orientation,
+            height,
+            interpretation_line,
+            mode,
+        },
+    ))
+}
+
+/// ^B5 - PLANET Code Barcode (`^B5o,h,f,g`)
+pub fn cmd_b5(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^B5").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Barcode1D {
+            kind: Barcode1DKind::Planet,
+            orientation,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            check_digit: Some('Y'),
+        },
+    ))
+}
+
+/// ^BD - UPS MaxiCode Barcode (`^BDm,n,t`)
+pub fn cmd_bd(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BD").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, mode) = opt_param(parse_u32).parse(args)?;
+    let (args_input, symbol_number) = param(parse_u32).parse(args_input)?;
+    let (args_input, total_symbols) = param(parse_u32).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::MaxiCode {
+            mode,
+            symbol_number,
+            total_symbols,
+        },
+    ))
+}
+
+/// ^BI - Industrial 2 of 5 Barcode (`^BIo,h,f,g`)
+pub fn cmd_bi(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BI").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Barcode1D {
+            kind: Barcode1DKind::Industrial2of5,
+            orientation,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            check_digit: Some('N'),
+        },
+    ))
+}
+
+/// ^BJ - Standard 2 of 5 Barcode (`^BJo,h,f,g`)
+pub fn cmd_bj(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BJ").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Barcode1D {
+            kind: Barcode1DKind::Standard2of5,
+            orientation,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            check_digit: Some('N'),
+        },
+    ))
+}
+
+/// ^BL - LOGMARS Barcode (`^BLo,h,g`)
+pub fn cmd_bl(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BL").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Barcode1D {
+            kind: Barcode1DKind::Logmars,
+            orientation,
+            height,
+            interpretation_line: Some('Y'),
+            interpretation_line_above,
+            check_digit: Some('N'),
+        },
+    ))
+}
+
+/// ^BP - Plessey Barcode (`^BPo,e,h,f,g`)
+pub fn cmd_bp(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BP").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, check_digit) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, height) = param(parse_u32).parse(args_input)?;
+    let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Barcode1D {
+            kind: Barcode1DKind::Plessey,
+            orientation,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            check_digit,
+        },
+    ))
+}
+
+/// ^BT - TLC39 Barcode (`^BTo,w1,r1,h1,w2,h2`)
+pub fn cmd_bt(input: Span) -> Res<cmd::Command> {
+    let (input, _) = cmd_prefix("^BT").parse(input)?;
+    let (rest, args) = cut(take_cmd_args).parse(input)?;
+    let (args_input, orientation) = opt_param(parse_char_upper).parse(args)?;
+    let (args_input, c39_width) = param(parse_u32).parse(args_input)?;
+    let (args_input, c39_ratio) = param(parse_f32).parse(args_input)?;
+    let (args_input, c39_height) = param(parse_u32).parse(args_input)?;
+    let (args_input, mpdf_width) = param(parse_u32).parse(args_input)?;
+    let (args_input, mpdf_row_height) = param(parse_u32).parse(args_input)?;
+    finish_args(args_input)?;
+
+    Ok((
+        rest,
+        cmd::Command::Tlc39 {
+            orientation,
+            c39_width,
+            c39_ratio,
+            c39_height,
+            mpdf_width,
+            mpdf_row_height,
+        },
+    ))
+}
+
+/// ^BM - MSI Barcode (`^BMo,b,h,f,g,e`)
 pub fn cmd_bm(input: Span) -> Res<cmd::Command> {
     let (input, _) = cmd_prefix("^BM").parse(input)?;
     let (rest, args) = cut(take_cmd_args).parse(input)?;
@@ -714,18 +942,18 @@ pub fn cmd_bm(input: Span) -> Res<cmd::Command> {
     let (args_input, height) = param(parse_u32).parse(args_input)?;
     let (args_input, interpretation_line) = param(parse_char_upper).parse(args_input)?;
     let (args_input, interpretation_line_above) = param(parse_char_upper).parse(args_input)?;
-    let (args_input, _print_check_digit) = param(parse_char_upper).parse(args_input)?;
+    let (args_input, print_check_digit) = param(parse_char_upper).parse(args_input)?;
     finish_args(args_input)?;
 
     Ok((
         rest,
-        cmd::Command::Barcode1D {
-            kind: Barcode1DKind::Msi,
+        cmd::Command::Msi {
             orientation,
+            check_digit,
             height,
             interpretation_line,
             interpretation_line_above,
-            check_digit,
+            print_check_digit,
         },
     ))
 }

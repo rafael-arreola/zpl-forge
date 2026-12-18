@@ -168,9 +168,9 @@ pub fn render_02_barcode_gallery() {
 
         ^FX ── Row 5 ──────────────────────────────────────────────
         ^FX 9. Codabar
-        ^FO50,780^A0N,24,24^FD9. Codabar (BB)^FS
+        ^FO50,780^A0N,24,24^FD9. Codabar (BK)^FS
         ^FO50,806^A0N,20,20^FDData: "A123456B"^FS
-        ^FO50,830^BBN,70,Y,N,Y^FDA123456B^FS
+        ^FO50,830^BKN,N,70,Y,N,A,B^FD123456^FS
 
         ^FX 10. MSI Barcode
         ^FO850,780^A0N,24,24^FD10. MSI Barcode (BM)^FS

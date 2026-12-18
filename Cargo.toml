@@ -4,7 +4,6 @@ version = "0.3.2"
 edition = "2024"
 description = "A fast, memory-safe ZPL (Zebra Programming Language) parser and renderer."
 repository = "https://github.com/rafael-arreola/zpl-forge"
-homepage = "https://github.com/rafael-arreola/zpl-forge"
 documentation = "https://docs.rs/zpl-forge"
 license = "MIT OR Apache-2.0"
 keywords = ["zpl", "zebra", "barcode", "parser", "graphics"]
@@ -41,8 +40,9 @@ base64 = { version = "0.23", optional = true }
 # default-features off: we only use the barcode *encoder* (MultiFormatWriter);
 # rxing's defaults pull the full image decode stack (avif/rav1e, exr, tiff...).
 # `encoding_rs` is mandatory for its CharacterSet support. Since 0.9 the
-# encoders and each symbology family are opt-in features; we enable only the
-# formats zpl-forge emits (skipping aztec/maxicode and all decoders).
+# encoders and each symbology family are opt-in features; we enable 1D +
+# QR/DataMatrix/PDF417/Aztec encoders (skipping all decoders). Extended
+# symbologies (MaxiCode, GS1 DataBar, Codablock-F, Code 49, etc.) use `bwipp`.
 rxing = { version = "0.9", default-features = false, features = [
     "encoding_rs",
     "encoders",
@@ -60,13 +60,18 @@ lopdf = { version = "0.44", default-features = false, features = [
     "font_embedding",
 ], optional = true }
 flate2 = { version = "1.1", optional = true }
+# Pure-Rust BWIPP port for extended ZPL II symbologies (MaxiCode, GS1 DataBar,
+# Codablock-F, Code 49, MicroPDF417, Code 11, PLANET, Plessey, Industrial/Std 2of5, LOGMARS).
+bwipp = { package = "bwipp-rs", version = "0.1.1", default-features = false, optional = true }
 
 [features]
-default = ["png", "pdf"]
+default = ["png", "pdf", "extended-barcodes"]
 # PNG raster backend (image + imageproc + barcode generation)
 png = ["dep:image", "dep:imageproc", "dep:rxing", "dep:base64"]
 # Native vector PDF backend (lopdf + flate2 + barcode generation)
 pdf = ["dep:lopdf", "dep:flate2", "dep:image", "dep:rxing", "dep:base64"]
+# Extended ZPL II barcode symbologies powered by `bwipp-rs`
+extended-barcodes = ["dep:bwipp"]
 # Internal debug logging via the `tracing` crate
 tracing = ["dep:tracing"]
 

@@ -8,23 +8,35 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 
+use super::barcodes::cache::{
+    CACHE_AZTEC, CACHE_BARCODE_1D, CACHE_CODABLOCK, CACHE_CODE39, CACHE_CODE49, CACHE_CODE128,
+    CACHE_DATAMATRIX, CACHE_GS1_DATABAR, CACHE_MAXICODE, CACHE_MICROPDF417, CACHE_PDF417,
+    CACHE_QRCODE, CACHE_TLC39, CacheKey, ParamsHash, barcode_1d_kind_tag, get_or_encode,
+};
+use super::barcodes::{
+    self, BarKind, BarcodeGeometry, BitGrid, EncodedBarcode, HexGrid, HriSpec, HriSplit, LinearBar,
+    PostalBar, PostalBarHeight, StackedRow,
+};
+use crate::engine::{
+    AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code49Config, Code128Config,
+    DataMatrixConfig, FontManager, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Tlc39Config,
+    ZplForgeBackend,
+};
+use crate::{ZplError, ZplResult};
 use ab_glyph::{Font, FontArc};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use lopdf::{Document, FontData, Object, Stream, dictionary};
-use rxing::common::BitMatrix;
-use rxing::datamatrix::encoder::SymbolShapeHint;
-use rxing::{BarcodeFormat, EncodeHintType, EncodeHintValue, EncodeHints};
-
-use super::{barcode_1d_format, barcode_cache, symbology};
-use crate::engine::{Barcode1DKind, FontManager, ZplForgeBackend};
-use crate::{ZplError, ZplResult};
 
 /// Bézier control-point factor for approximating a quarter-circle arc.
 const KAPPA: f64 = 0.5522847498;
 
-/// `rxing`'s numeric code for PDF417 text compaction.
-const PDF417_TEXT_COMPACTION: u32 = 1;
+/// Fraction of symbol height used by POSTNET/PLANET short bars (matches Labelary).
+const POSTAL_SHORT_RATIO: f64 = 0.4;
+
+/// Standard MaxiCode outer-to-inner concentric finder ring radii, in horizontal
+/// hex pitches (`pitch_x`), matching ISO/IEC 16023 (`0.63..4.43`).
+const MAXICODE_BULLSEYE_RINGS: [(f64, f64); 3] = [(0.63, 1.39), (2.15, 2.91), (3.67, 4.43)];
 
 // ─── WinAnsi (CP1252) encoding ──────────────────────────────────────────────
 //
@@ -663,477 +675,756 @@ impl PdfNativeBackend {
         Ok(())
     }
 
-    /// Map a local rectangle inside a 1-D barcode to absolute dot coordinates
-    /// according to the requested orientation.
+    /// Map a local rectangle `(lx, ly, w, h)` inside a `(full_w, full_h)` symbol
+    /// box anchored at `(base_x, base_y)` to absolute dot coordinates according
+    /// to ZPL `orientation` (`'N'`, `'R'`, `'I'`, `'B'`).
+    #[allow(clippy::too_many_arguments)]
+    fn transform_rect(
+        orientation: char,
+        base_x: f64,
+        base_y: f64,
+        lx: f64,
+        ly: f64,
+        w: f64,
+        h: f64,
+        full_w: f64,
+        full_h: f64,
+    ) -> (f64, f64, f64, f64) {
+        match orientation {
+            'R' => (base_x + (full_h - (ly + h)), base_y + lx, h, w),
+            'I' => (
+                base_x + (full_w - (lx + w)),
+                base_y + (full_h - (ly + h)),
+                w,
+                h,
+            ),
+            'B' => (base_x + ly, base_y + (full_w - (lx + w)), h, w),
+            _ => (base_x + lx, base_y + ly, w, h),
+        }
+    }
+
+    /// Computes vertical HRI layout inside local unrotated coordinates.
     ///
-    /// Returns `(abs_x, abs_y, width, height)` – all in dots.
-    #[allow(clippy::too_many_arguments)]
-    fn transform_1d_bar(
-        orientation: char,
-        base_x: u32,
-        base_y: u32,
-        lx: i32,
-        ly: i32,
-        w: u32,
-        h: u32,
-        bw: u32,
-        bh: u32,
-    ) -> (i32, i32, u32, u32) {
-        match orientation {
-            'R' => {
-                let nx = bh as i32 - (ly + h as i32);
-                let ny = lx;
-                (base_x as i32 + nx, base_y as i32 + ny, h, w)
-            }
-            'I' => {
-                let nx = bw as i32 - (lx + w as i32);
-                let ny = bh as i32 - (ly + h as i32);
-                (base_x as i32 + nx, base_y as i32 + ny, w, h)
-            }
-            'B' => {
-                let nx = ly;
-                let ny = bw as i32 - (lx + w as i32);
-                (base_x as i32 + nx, base_y as i32 + ny, h, w)
-            }
-            _ => (base_x as i32 + lx, base_y as i32 + ly, w, h),
+    /// Returns `(bars_ly, text_ly, total_h, metrics)` where `metrics` is
+    /// `Some((font_char, text_h, text_w, gap))` when HRI should be drawn.
+    /// When `above == true` (`g=Y`), HRI is anchored at local `y = 0` and bars
+    /// are shifted down by `text_h + gap`.
+    #[allow(clippy::type_complexity)]
+    fn hri_layout(
+        hri: Option<&HriSpec>,
+        module_width: u32,
+        sym_h: f64,
+    ) -> (f64, f64, f64, Option<(char, u32, u32, u32)>) {
+        let Some(spec) = hri else {
+            return (0.0, 0.0, sym_h, None);
+        };
+        if spec.text.is_empty() {
+            return (0.0, 0.0, sym_h, None);
+        }
+        let metrics @ (_, text_h, _, gap) =
+            crate::engine::font::interpretation_metrics(module_width.max(1));
+        let band = (text_h.saturating_add(gap)) as f64;
+        if spec.above {
+            (band, 0.0, sym_h + band, Some(metrics))
+        } else {
+            (0.0, sym_h + gap as f64, sym_h + band, Some(metrics))
         }
     }
 
-    /// Same as [`Self::transform_1d_bar`] but for 2-D codes (QR).
+    /// Dispatches rendering of any encoded barcode geometry plus optional HRI.
     #[allow(clippy::too_many_arguments)]
-    fn transform_2d_cell(
+    fn render_encoded_barcode(
+        &mut self,
+        encoded: &EncodedBarcode,
+        x: u32,
+        y: u32,
         orientation: char,
-        base_x: u32,
-        base_y: u32,
-        lx: i32,
-        ly: i32,
-        w: u32,
-        h: u32,
-        full_w: u32,
-        full_h: u32,
-    ) -> (i32, i32, u32, u32) {
-        match orientation {
-            'R' => {
-                let nx = full_h as i32 - (ly + h as i32);
-                let ny = lx;
-                (base_x as i32 + nx, base_y as i32 + ny, h, w)
-            }
-            'I' => {
-                let nx = full_w as i32 - (lx + w as i32);
-                let ny = full_h as i32 - (ly + h as i32);
-                (base_x as i32 + nx, base_y as i32 + ny, w, h)
-            }
-            'B' => {
-                let nx = ly;
-                let ny = full_w as i32 - (lx + w as i32);
-                (base_x as i32 + nx, base_y as i32 + ny, h, w)
-            }
-            _ => (base_x as i32 + lx, base_y as i32 + ly, w, h),
+        module_width: f64,
+        bar_height: f64,
+        cell_h: f64,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mw_u32 = (module_width.round() as u32).max(1);
+        match &encoded.geometry {
+            BarcodeGeometry::Linear {
+                bars,
+                total_modules,
+                guard_extend,
+            } => self.draw_linear_geometry(
+                x,
+                y,
+                orientation,
+                module_width,
+                bar_height,
+                bars,
+                *total_modules as f64,
+                *guard_extend,
+                encoded.hri.as_ref(),
+                mw_u32,
+                reverse_print,
+            ),
+            BarcodeGeometry::Postal {
+                bars,
+                total_width_modules,
+            } => self.draw_postal_geometry(
+                x,
+                y,
+                orientation,
+                module_width,
+                bar_height,
+                bars,
+                *total_width_modules as f64,
+                encoded.hri.as_ref(),
+                mw_u32,
+                reverse_print,
+            ),
+            BarcodeGeometry::BitGrid(grid) => self.draw_bitgrid_geometry(
+                x,
+                y,
+                orientation,
+                module_width,
+                cell_h,
+                grid,
+                encoded.hri.as_ref(),
+                mw_u32,
+                reverse_print,
+            ),
+            BarcodeGeometry::StackedRows { rows } => self.draw_stacked_rows_geometry(
+                x,
+                y,
+                orientation,
+                module_width,
+                rows,
+                encoded.hri.as_ref(),
+                mw_u32,
+                reverse_print,
+            ),
+            BarcodeGeometry::HexGrid(grid) => self.draw_hexgrid_geometry(x, y, grid, reverse_print),
         }
     }
 
-    // ── 1-D barcode rendering (shared by Code 128 / Code 39) ──────
-
+    /// Emits a `BarcodeGeometry::Linear` symbol with optional extended EAN/UPC
+    /// guard bars and rotated/split HRI.
     #[allow(clippy::too_many_arguments)]
-    fn draw_1d_barcode(
+    fn draw_linear_geometry(
         &mut self,
         x: u32,
         y: u32,
         orientation: char,
-        height: u32,
-        module_width: u32,
-        ratio: f32,
-        data: &str,
-        format: BarcodeFormat,
+        module_width: f64,
+        bar_height: f64,
+        bars: &[LinearBar],
+        total_modules: f64,
+        guard_extend: bool,
+        hri: Option<&HriSpec>,
+        hri_mw: u32,
         reverse_print: bool,
-        interpretation_line: char,
-        interpretation_line_above: char,
-        hints: Option<EncodeHints>,
-        hints_key: &str,
     ) -> ZplResult<()> {
-        let mw = module_width.max(1);
-        super::validate_raster_dimensions(mw, height)?;
-        let two_width = symbology::is_two_width(format);
-        if two_width
-            && (!ratio.is_finite()
-                || ratio <= 0.0
-                || ((mw as f32) * ratio).round() > super::MAX_IMAGE_DIMENSION as f32)
-        {
-            return Err(ZplError::BackendError(
-                "Invalid barcode wide:narrow ratio".into(),
-            ));
-        }
-        let numeric_data;
-        let data = match format {
-            BarcodeFormat::EAN_13
-            | BarcodeFormat::EAN_8
-            | BarcodeFormat::UPC_A
-            | BarcodeFormat::UPC_E
-            | BarcodeFormat::ITF => {
-                numeric_data = data
-                    .chars()
-                    .filter(|c| c.is_ascii_digit())
-                    .collect::<String>();
-                &numeric_data
-            }
-            _ => data,
-        };
-
-        let padded_data;
-        let data = if format == BarcodeFormat::ITF && data.len() % 2 != 0 {
-            padded_data = format!("0{}", data);
-            &padded_data
+        let mw = module_width.max(1.0);
+        let bh = bar_height.max(1.0);
+        let sym_w = (total_modules * mw).max(1.0);
+        let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, bh);
+        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
+            (total_h.ceil() as u32, sym_w.ceil() as u32)
         } else {
-            data
+            (sym_w.ceil() as u32, total_h.ceil() as u32)
+        };
+        Self::validate_barcode_bounds(x, y, draw_w.max(1), draw_h.max(1))?;
+
+        let guard_ext = if guard_extend && hri.is_some_and(|h| !h.above) {
+            (mw * 5.0).min(hri_metrics.map_or(0.0, |(_, th, _, gap)| (th + gap) as f64))
+        } else {
+            0.0
         };
 
-        let bit_matrix = barcode_cache::encode_cached(format, data, hints_key, hints.as_ref())?;
-        super::validate_raster_dimensions(bit_matrix.getWidth(), bit_matrix.getHeight())?;
-        if !two_width {
-            // Every run uses modules * mw in matrix_elements; check the total
-            // first so neither the multiplication nor its footprint can overflow.
-            let width = bit_matrix
-                .getWidth()
-                .checked_mul(mw)
-                .ok_or_else(|| ZplError::BackendError("Barcode width overflows".into()))?;
-            super::validate_raster_dimensions(width, height)?;
+        self.save_state();
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
+            self.set_fill_color(0.0, 0.0, 0.0);
         }
-        // Two-width symbologies are re-laid-out at the ^BY ratio; every other
-        // symbology keeps the encoder's module widths.
-        let elements = symbology::matrix_elements(&bit_matrix, mw, two_width.then_some(ratio));
+        for bar in bars {
+            let ext = if guard_extend && bar.kind == BarKind::Guard {
+                guard_ext
+            } else {
+                0.0
+            };
+            let (rx, ry, rw, rh) = Self::transform_rect(
+                orientation,
+                x as f64,
+                y as f64,
+                bar.x as f64 * mw,
+                bars_ly,
+                bar.width as f64 * mw,
+                bh + ext,
+                sym_w,
+                total_h,
+            );
+            let px = self.d2pt(rx);
+            let py = self.height_pt - self.d2pt(ry + rh);
+            self.emit_nums(&[px, py, self.d2pt(rw), self.d2pt(rh)], "re");
+        }
+        self.emit_op("f");
+        self.restore_state();
 
-        self.draw_elements(
-            x,
-            y,
+        if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
+            self.draw_hri_spec(
+                x,
+                y,
+                orientation,
+                mw,
+                sym_w,
+                total_h,
+                text_ly,
+                spec,
+                metrics,
+                Some(bars),
+                reverse_print,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Emits a `BarcodeGeometry::Postal` symbol (`^BZ` POSTNET, `^B5` PLANET).
+    ///
+    /// Short bars are bottom-aligned in `'N'`, placing them on the left edge
+    /// in `'R'` (90° CW) and on the right edge in `'B'` (270° CW).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_postal_geometry(
+        &mut self,
+        x: u32,
+        y: u32,
+        orientation: char,
+        module_width: f64,
+        bar_height: f64,
+        bars: &[PostalBar],
+        total_width_modules: f64,
+        hri: Option<&HriSpec>,
+        hri_mw: u32,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mw = module_width.max(1.0);
+        let bh = bar_height.max(1.0);
+        let short_h = (bh * POSTAL_SHORT_RATIO).round().max(1.0);
+        let sym_w = (total_width_modules * mw).max(1.0);
+        let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, bh);
+        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
+            (total_h.ceil() as u32, sym_w.ceil() as u32)
+        } else {
+            (sym_w.ceil() as u32, total_h.ceil() as u32)
+        };
+        Self::validate_barcode_bounds(x, y, draw_w.max(1), draw_h.max(1))?;
+
+        self.save_state();
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
+            self.set_fill_color(0.0, 0.0, 0.0);
+        }
+        for bar in bars {
+            let h = match bar.height {
+                PostalBarHeight::Full => bh,
+                PostalBarHeight::Half => short_h,
+            };
+            let local_y = bars_ly + (bh - h);
+            let (rx, ry, rw, rh) = Self::transform_rect(
+                orientation,
+                x as f64,
+                y as f64,
+                bar.x_modules as f64 * mw,
+                local_y,
+                bar.width_modules as f64 * mw,
+                h,
+                sym_w,
+                total_h,
+            );
+            let px = self.d2pt(rx);
+            let py = self.height_pt - self.d2pt(ry + rh);
+            self.emit_nums(&[px, py, self.d2pt(rw), self.d2pt(rh)], "re");
+        }
+        self.emit_op("f");
+        self.restore_state();
+
+        if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
+            self.draw_hri_spec(
+                x,
+                y,
+                orientation,
+                mw,
+                sym_w,
+                total_h,
+                text_ly,
+                spec,
+                metrics,
+                None,
+                reverse_print,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Emits a `BarcodeGeometry::BitGrid` using horizontal run-length merging
+    /// via `grid.row_runs(y)` (one `re` per contiguous dark run).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bitgrid_geometry(
+        &mut self,
+        x: u32,
+        y: u32,
+        orientation: char,
+        cell_w: f64,
+        cell_h: f64,
+        grid: &BitGrid,
+        hri: Option<&HriSpec>,
+        hri_mw: u32,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let cw = cell_w.max(1.0);
+        let ch = cell_h.max(1.0);
+        let sym_w = (grid.width as f64 * cw).max(1.0);
+        let sym_h = (grid.height as f64 * ch).max(1.0);
+        let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, sym_h);
+        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
+            (total_h.ceil() as u32, sym_w.ceil() as u32)
+        } else {
+            (sym_w.ceil() as u32, total_h.ceil() as u32)
+        };
+        Self::validate_barcode_bounds(x, y, draw_w.max(1), draw_h.max(1))?;
+
+        self.save_state();
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
+            self.set_fill_color(0.0, 0.0, 0.0);
+        }
+        for gy in 0..grid.height {
+            let ly = bars_ly + gy as f64 * ch;
+            for (start_x, len) in grid.row_runs(gy) {
+                let lx = start_x as f64 * cw;
+                let rw = len as f64 * cw;
+                let (rx, ry, pw, ph) = Self::transform_rect(
+                    orientation,
+                    x as f64,
+                    y as f64,
+                    lx,
+                    ly,
+                    rw,
+                    ch,
+                    sym_w,
+                    total_h,
+                );
+                let px = self.d2pt(rx);
+                let py = self.height_pt - self.d2pt(ry + ph);
+                self.emit_nums(&[px, py, self.d2pt(pw), self.d2pt(ph)], "re");
+            }
+        }
+        self.emit_op("f");
+        self.restore_state();
+
+        if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
+            self.draw_hri_spec(
+                x,
+                y,
+                orientation,
+                cw,
+                sym_w,
+                total_h,
+                text_ly,
+                spec,
+                metrics,
+                None,
+                reverse_print,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Emits a `BarcodeGeometry::StackedRows` symbol (`^BB` Codablock-F, `^BT` TLC39).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stacked_rows_geometry(
+        &mut self,
+        x: u32,
+        y: u32,
+        orientation: char,
+        unit_dots: f64,
+        rows: &[StackedRow],
+        hri: Option<&HriSpec>,
+        hri_mw: u32,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let unit = unit_dots.max(1.0);
+        let sym_w = rows
+            .iter()
+            .map(|r| r.total_modules as f64 * unit)
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        let sym_h = rows
+            .iter()
+            .map(|r| (r.y_modules + r.height_modules) as f64 * unit)
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        let (bars_ly, text_ly, total_h, hri_metrics) = Self::hri_layout(hri, hri_mw, sym_h);
+        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
+            (total_h.ceil() as u32, sym_w.ceil() as u32)
+        } else {
+            (sym_w.ceil() as u32, total_h.ceil() as u32)
+        };
+        Self::validate_barcode_bounds(x, y, draw_w.max(1), draw_h.max(1))?;
+
+        self.save_state();
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
+            self.set_fill_color(0.0, 0.0, 0.0);
+        }
+        for row in rows {
+            let ly = bars_ly + row.y_modules as f64 * unit;
+            let rh = (row.height_modules as f64 * unit).max(1.0);
+            for bar in &row.bars {
+                let (rx, ry, pw, ph) = Self::transform_rect(
+                    orientation,
+                    x as f64,
+                    y as f64,
+                    bar.x as f64 * unit,
+                    ly,
+                    bar.width as f64 * unit,
+                    rh,
+                    sym_w,
+                    total_h,
+                );
+                let px = self.d2pt(rx);
+                let py = self.height_pt - self.d2pt(ry + ph);
+                self.emit_nums(&[px, py, self.d2pt(pw), self.d2pt(ph)], "re");
+            }
+        }
+        self.emit_op("f");
+        self.restore_state();
+
+        if let (Some(spec), Some(metrics)) = (hri, hri_metrics) {
+            self.draw_hri_spec(
+                x,
+                y,
+                orientation,
+                unit,
+                sym_w,
+                total_h,
+                text_ly,
+                spec,
+                metrics,
+                None,
+                reverse_print,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Emits a `BarcodeGeometry::HexGrid` (UPS MaxiCode) as true 6-vertex vector
+    /// hexagons plus 3 concentric vector bullseye finder rings (even-odd `f*` so
+    /// `reverse_print` never paints opaque white gaps).
+    ///
+    /// Sized to standard MaxiCode 1-inch width (`72.0` pt, DPI-independent).
+    fn draw_hexgrid_geometry(
+        &mut self,
+        x: u32,
+        y: u32,
+        grid: &HexGrid,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        if grid.cols == 0 || grid.rows == 0 {
+            return Ok(());
+        }
+        let symbol_w_pt = 72.0_f64;
+        let pitch_x = symbol_w_pt / (grid.cols as f64 + 0.5);
+        let sqrt3 = 3.0_f64.sqrt();
+        let pitch_y = pitch_x * (sqrt3 / 2.0);
+        let r_cell = pitch_x / sqrt3;
+        let r_hex = r_cell * 0.90;
+        let dx = r_hex * (sqrt3 / 2.0);
+        let dy = r_hex * 0.5;
+        let symbol_h_pt = (grid.rows.saturating_sub(1) as f64) * pitch_y + 2.0 * r_cell;
+
+        let span_w_dots = (symbol_w_pt / self.scale).ceil().max(1.0) as u32;
+        let span_h_dots = (symbol_h_pt / self.scale).ceil().max(1.0) as u32;
+        Self::validate_barcode_bounds(x, y, span_w_dots, span_h_dots)?;
+
+        let origin_x = self.x_pt(x as f64);
+        let origin_y_top = self.height_pt - self.d2pt(y as f64);
+
+        self.save_state();
+        if reverse_print {
+            self.begin_reverse_print();
+        } else {
+            self.set_fill_color(0.0, 0.0, 0.0);
+        }
+
+        for row in 0..grid.rows {
+            let offset = if HexGrid::row_is_offset(row) {
+                0.5
+            } else {
+                0.0
+            };
+            let cy = origin_y_top - r_cell - row as f64 * pitch_y;
+            for col in 0..grid.cols {
+                if !grid.is_set(row, col) {
+                    continue;
+                }
+                let cx = origin_x + (col as f64 + 0.5 + offset) * pitch_x;
+                self.emit_nums(&[cx, cy + r_hex], "m");
+                self.emit_nums(&[cx + dx, cy + dy], "l");
+                self.emit_nums(&[cx + dx, cy - dy], "l");
+                self.emit_nums(&[cx, cy - r_hex], "l");
+                self.emit_nums(&[cx - dx, cy - dy], "l");
+                self.emit_nums(&[cx - dx, cy + dy], "l");
+                self.emit_op("h");
+            }
+        }
+        self.emit_op("f");
+
+        if grid.bullseye {
+            let bx = origin_x + 14.5 * pitch_x;
+            let by = origin_y_top - r_cell - 16.0 * pitch_y;
+            for &(r_in, r_out) in &MAXICODE_BULLSEYE_RINGS {
+                let outer = r_out * pitch_x;
+                let inner = r_in * pitch_x;
+                self.push_ellipse_path(bx, by, outer, outer);
+                self.push_ellipse_path(bx, by, inner, inner);
+            }
+            self.emit_op("f*");
+        }
+
+        self.restore_state();
+        Ok(())
+    }
+
+    /// Computes EAN/UPC data group spans `(left_start, left_end, right_start, right_end)`
+    /// in dot coordinates directly from `BarKind::Guard` bars.
+    fn ean_upc_group_spans(bars: &[LinearBar], total_modules: f64) -> (f64, f64, f64, f64) {
+        let first_normal = bars.iter().position(|b| b.kind == BarKind::Normal);
+        let last_normal = bars.iter().rposition(|b| b.kind == BarKind::Normal);
+        let (Some(fn_idx), Some(ln_idx)) = (first_normal, last_normal) else {
+            return (0.0, total_modules * 0.5, total_modules * 0.5, total_modules);
+        };
+        let left_start = bars[fn_idx].x as f64;
+        let right_end = (bars[ln_idx].x + bars[ln_idx].width) as f64;
+        let center_guards: Vec<&LinearBar> = bars[fn_idx..=ln_idx]
+            .iter()
+            .filter(|b| b.kind == BarKind::Guard)
+            .collect();
+        if let (Some(first_c), Some(last_c)) = (center_guards.first(), center_guards.last()) {
+            let left_end = first_c.x as f64;
+            let right_start = (last_c.x + last_c.width) as f64;
+            (left_start, left_end, right_start, right_end)
+        } else {
+            (left_start, right_end, right_end, right_end)
+        }
+    }
+
+    /// Emits a rotated HRI text segment transformed from local barcode coordinates.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_hri_segment(
+        &mut self,
+        x: u32,
+        y: u32,
+        orientation: char,
+        local_x: f64,
+        local_y: f64,
+        sym_w: f64,
+        total_h: f64,
+        font_char: char,
+        text_h: u32,
+        text_w: u32,
+        text: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let seg_w = self.get_text_width(text, font_char, Some(text_h), Some(text_w)) as f64;
+        let (tx, ty, _, _) = Self::transform_rect(
             orientation,
-            height,
-            module_width,
-            &elements,
+            x as f64,
+            y as f64,
+            local_x,
+            local_y,
+            seg_w,
+            text_h as f64,
+            sym_w,
+            total_h,
+        );
+        let draw_x = tx.max(0.0).round() as u32;
+        let draw_y = ty.max(0.0).round() as u32;
+        self.draw_text(
+            draw_x,
+            draw_y,
+            font_char,
+            Some(text_h),
+            Some(text_w),
+            orientation,
+            text,
             reverse_print,
-            interpretation_line,
-            interpretation_line_above,
-            data,
+            None,
         )
     }
 
-    /// Emits a 1-D barcode from pre-computed dot-width elements plus its
-    /// interpretation line, shared by rxing-encoded and natively-encoded
-    /// symbologies.
+    /// Renders an [`HriSpec`] (plain centered or split EAN/UPC) rotated to match
+    /// the barcode orientation and respecting `above` and `reverse_print`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_elements(
+    fn draw_hri_spec(
         &mut self,
         x: u32,
         y: u32,
         orientation: char,
-        height: u32,
-        module_width: u32,
-        elements: &[symbology::Element],
+        module_width: f64,
+        sym_w: f64,
+        total_h: f64,
+        text_ly: f64,
+        spec: &HriSpec,
+        metrics: (char, u32, u32, u32),
+        bars: Option<&[LinearBar]>,
         reverse_print: bool,
-        interpretation_line: char,
-        interpretation_line_above: char,
-        data: &str,
     ) -> ZplResult<()> {
-        let bh = height;
-        let bw = elements.iter().try_fold(0u32, |total, element| {
-            if element.width == 0 {
-                return Err(ZplError::BackendError(
-                    "Barcode element has zero width".into(),
-                ));
-            }
-            total
-                .checked_add(element.width)
-                .ok_or_else(|| ZplError::BackendError("Barcode width overflows".into()))
-        })?;
-
-        let (full_w, full_h) = match orientation {
-            'R' | 'B' => (bh, bw),
-            _ => (bw, bh),
-        };
-        Self::validate_barcode_bounds(x, y, full_w, full_h)?;
-        super::validate_raster_dimensions(module_width.max(1), 1)?;
-
-        // ── emit bar rectangles ────────────────────────────────────
-        self.save_state();
-        if reverse_print {
-            self.begin_reverse_print();
+        let (font_char, text_h, text_w, _) = metrics;
+        let eff_orient = if matches!(spec.orientation, 'N' | 'R' | 'I' | 'B') {
+            spec.orientation
         } else {
-            self.set_fill_color(0.0, 0.0, 0.0);
-        }
+            orientation
+        };
 
-        let mut cursor = 0u32;
-        for element in elements {
-            let next = cursor
-                .checked_add(element.width)
-                .ok_or_else(|| ZplError::BackendError("Barcode cursor overflows".into()))?;
-            if element.bar {
-                let (rx, ry, rw, rh) = Self::transform_1d_bar(
-                    orientation,
-                    x,
-                    y,
-                    cursor as i32,
-                    0,
-                    element.width,
-                    bh,
-                    bw,
-                    bh,
-                );
-                let px = self.d2pt(rx as f64);
-                let py = self.height_pt - self.d2pt(ry as f64 + rh as f64);
-                let pw = self.d2pt(rw as f64);
-                let ph = self.d2pt(rh as f64);
-                self.emit_nums(&[px, py, pw, ph], "re");
-            }
-            cursor = next;
-        }
-        self.emit_op("f");
-        self.restore_state();
-
-        // ── interpretation line ────────────────────────────────────
-        if interpretation_line == 'Y' {
-            self.draw_interpretation_line(
+        if !spec.above
+            && let (Some(split), Some(bar_slice)) = (spec.split_segments.as_ref(), bars)
+        {
+            self.draw_split_hri(
                 x,
                 y,
-                full_w,
-                full_h,
+                eff_orient,
                 module_width,
-                data,
-                interpretation_line_above,
+                sym_w,
+                total_h,
+                text_ly,
+                font_char,
+                text_h,
+                text_w,
+                split,
+                bar_slice,
                 reverse_print,
             )?;
-        }
-
-        Ok(())
-    }
-
-    /// Emits a POSTNET symbol.
-    ///
-    /// POSTNET encodes data in bar *height* rather than bar width, so it needs
-    /// its own painter: all bars share the module width on a fixed pitch, and a
-    /// binary 0 is a bottom-aligned half-height bar.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_postnet(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        module_width: u32,
-        data: &str,
-        reverse_print: bool,
-        interpretation_line: char,
-        interpretation_line_above: char,
-    ) -> ZplResult<()> {
-        super::validate_raster_dimensions(module_width.max(1), height)?;
-        let (bar_w, gap) = symbology::postnet_pitch(module_width);
-        let pitch = bar_w
-            .checked_add(gap)
-            .ok_or_else(|| ZplError::BackendError("POSTNET pitch overflows".into()))?;
-        // Five bars per digit, five for the check digit and two frame bars.
-        // Check the resulting footprint before the native encoder allocates.
-        let digit_count = u32::try_from(data.bytes().filter(|byte| byte.is_ascii_digit()).count())
-            .map_err(|_| ZplError::BackendError("POSTNET digit count overflows".into()))?;
-        let bar_count = digit_count
-            .checked_mul(5)
-            .and_then(|count| count.checked_add(7))
-            .ok_or_else(|| ZplError::BackendError("POSTNET bar count overflows".into()))?;
-        let full_w = bar_count
-            .checked_mul(pitch)
-            .and_then(|width| width.checked_sub(gap))
-            .ok_or_else(|| ZplError::BackendError("POSTNET width overflows".into()))?;
-        let (span_w, span_h) = match orientation {
-            'R' | 'B' => (height, full_w),
-            _ => (full_w, height),
-        };
-        Self::validate_barcode_bounds(x, y, span_w, span_h)?;
-        let short_h = ((height as f32) * symbology::POSTNET_SHORT_RATIO).round() as u32;
-        if short_h == 0 {
-            return Err(ZplError::BackendError(
-                "POSTNET short bars have zero height".into(),
-            ));
-        }
-        let bars = symbology::postnet_bars(data);
-
-        self.save_state();
-        if reverse_print {
-            self.begin_reverse_print();
-        } else {
-            self.set_fill_color(0.0, 0.0, 0.0);
-        }
-        for (i, bar) in bars.iter().enumerate() {
-            let index = u32::try_from(i)
-                .map_err(|_| ZplError::BackendError("POSTNET bar index overflows".into()))?;
-            let lx = index
-                .checked_mul(pitch)
-                .ok_or_else(|| ZplError::BackendError("POSTNET bar offset overflows".into()))?;
-            let h = match bar {
-                symbology::BarHeight::Full => height,
-                symbology::BarHeight::Half => short_h,
-            };
-            // Short bars are bottom-aligned with the full-height bars.
-            let top = height.saturating_sub(h);
-            let (rx, ry, rw, rh) = Self::transform_1d_bar(
-                orientation,
-                x,
-                y,
-                lx as i32,
-                top as i32,
-                bar_w,
-                h,
-                full_w,
-                height,
-            );
-            let px = self.d2pt(rx as f64);
-            let py = self.height_pt - self.d2pt(ry as f64 + rh as f64);
-            self.emit_nums(&[px, py, self.d2pt(rw as f64), self.d2pt(rh as f64)], "re");
-        }
-        self.emit_op("f");
-        self.restore_state();
-
-        if interpretation_line == 'Y' {
-            let digits: String = data.chars().filter(|c| c.is_ascii_digit()).collect();
-            self.draw_interpretation_line(
-                x,
-                y,
-                span_w,
-                span_h,
-                module_width,
-                &digits,
-                interpretation_line_above,
-                reverse_print,
-            )?;
-        }
-
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_interpretation_line(
-        &mut self,
-        x: u32,
-        y: u32,
-        full_w: u32,
-        full_h: u32,
-        module_width: u32,
-        data: &str,
-        interpretation_line_above: char,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        if data.is_empty() {
             return Ok(());
         }
-        {
-            super::validate_raster_dimensions(module_width.max(1), 1)?;
-            let (font_char, text_h, text_w, gap) =
-                crate::engine::font::interpretation_metrics(module_width);
-            super::validate_raster_dimensions(text_w, text_h)?;
-            let text_y = if interpretation_line_above == 'Y' {
-                let above = text_h.checked_add(gap).ok_or_else(|| {
-                    ZplError::BackendError("Barcode text offset overflows".into())
-                })?;
-                y.saturating_sub(above)
-            } else {
-                y.checked_add(full_h)
-                    .and_then(|bottom| bottom.checked_add(gap))
-                    .ok_or_else(|| {
-                        ZplError::BackendError("Barcode text coordinates overflow".into())
-                    })?
-            };
 
-            let text_width = self.get_text_width(data, font_char, Some(text_h), Some(text_w));
-            let text_x = if full_w > text_width {
-                x.checked_add((full_w - text_width) / 2).ok_or_else(|| {
-                    ZplError::BackendError("Barcode text coordinates overflow".into())
-                })?
-            } else {
-                x
-            };
-            if text_width > 0 {
-                Self::validate_barcode_bounds(text_x, text_y, text_width, text_h)?;
-            }
-
-            self.draw_text(
-                text_x,
-                text_y,
-                font_char,
-                Some(text_h),
-                Some(text_w),
-                'N',
-                data,
-                reverse_print,
-                None,
-            )?;
-        }
-
-        Ok(())
+        let tw = self.get_text_width(&spec.text, font_char, Some(text_h), Some(text_w)) as f64;
+        let local_x = if sym_w > tw { (sym_w - tw) / 2.0 } else { 0.0 };
+        self.emit_hri_segment(
+            x,
+            y,
+            eff_orient,
+            local_x,
+            text_ly,
+            sym_w,
+            total_h,
+            font_char,
+            text_h,
+            text_w,
+            &spec.text,
+            reverse_print,
+        )
     }
 
-    /// Paints every set cell of a 2-D bit matrix as a filled rectangle,
-    /// scaling each cell to `cell_w` × `cell_h` dots and applying the
-    /// requested orientation.
+    /// Positions split EAN/UPC guard and group digits relative to the guard bars.
     #[allow(clippy::too_many_arguments)]
-    fn fill_matrix_cells(
+    fn draw_split_hri(
         &mut self,
         x: u32,
         y: u32,
         orientation: char,
-        cell_w: u32,
-        cell_h: u32,
-        bit_matrix: &BitMatrix,
+        module_width: f64,
+        sym_w: f64,
+        total_h: f64,
+        text_ly: f64,
+        font_char: char,
+        text_h: u32,
+        text_w: u32,
+        split: &HriSplit,
+        bars: &[LinearBar],
         reverse_print: bool,
     ) -> ZplResult<()> {
-        super::validate_raster_dimensions(cell_w, cell_h)?;
-        let bw = bit_matrix.getWidth();
-        let bh = bit_matrix.getHeight();
-        let full_w = bw
-            .checked_mul(cell_w)
-            .ok_or_else(|| ZplError::BackendError("Barcode width overflows".into()))?;
-        let full_h = bh
-            .checked_mul(cell_h)
-            .ok_or_else(|| ZplError::BackendError("Barcode height overflows".into()))?;
-        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
-            (full_h, full_w)
-        } else {
-            (full_w, full_h)
-        };
-        Self::validate_barcode_bounds(x, y, draw_w, draw_h)?;
+        let total_modules = sym_w / module_width;
+        let (ls, le, rs, re) = Self::ean_upc_group_spans(bars, total_modules);
+        let pad = (module_width * 1.5).max(2.0);
 
-        self.save_state();
-        if reverse_print {
-            self.begin_reverse_print();
-        } else {
-            self.set_fill_color(0.0, 0.0, 0.0);
+        if let Some(lg) = &split.left_guard {
+            let w = self.get_text_width(lg, font_char, Some(text_h), Some(text_w)) as f64;
+            self.emit_hri_segment(
+                x,
+                y,
+                orientation,
+                -(w + pad),
+                text_ly,
+                sym_w,
+                total_h,
+                font_char,
+                text_h,
+                text_w,
+                lg,
+                reverse_print,
+            )?;
         }
-
-        for gy in 0..bh {
-            let ly = gy
-                .checked_mul(cell_h)
-                .ok_or_else(|| ZplError::BackendError("Barcode row offset overflows".into()))?;
-            for gx in 0..bw {
-                if bit_matrix.get(gx, gy) {
-                    let lx = gx.checked_mul(cell_w).ok_or_else(|| {
-                        ZplError::BackendError("Barcode column offset overflows".into())
-                    })?;
-                    let (rx, ry, rw, rh) = Self::transform_2d_cell(
-                        orientation,
-                        x,
-                        y,
-                        lx as i32,
-                        ly as i32,
-                        cell_w,
-                        cell_h,
-                        full_w,
-                        full_h,
-                    );
-                    let px = self.d2pt(rx as f64);
-                    let py = self.height_pt - self.d2pt(ry as f64 + rh as f64);
-                    let pw = self.d2pt(rw as f64);
-                    let ph = self.d2pt(rh as f64);
-                    self.emit_nums(&[px, py, pw, ph], "re");
-                }
-            }
+        if !split.left_group.is_empty() {
+            let span_start = ls * module_width;
+            let span_w = (le - ls) * module_width;
+            let w = self.get_text_width(&split.left_group, font_char, Some(text_h), Some(text_w))
+                as f64;
+            let lx = span_start + ((span_w - w) / 2.0).max(0.0);
+            self.emit_hri_segment(
+                x,
+                y,
+                orientation,
+                lx,
+                text_ly,
+                sym_w,
+                total_h,
+                font_char,
+                text_h,
+                text_w,
+                &split.left_group,
+                reverse_print,
+            )?;
         }
-        self.emit_op("f");
-        self.restore_state();
+        if !split.right_group.is_empty() {
+            let span_start = rs * module_width;
+            let span_w = (re - rs) * module_width;
+            let w = self.get_text_width(&split.right_group, font_char, Some(text_h), Some(text_w))
+                as f64;
+            let lx = span_start + ((span_w - w) / 2.0).max(0.0);
+            self.emit_hri_segment(
+                x,
+                y,
+                orientation,
+                lx,
+                text_ly,
+                sym_w,
+                total_h,
+                font_char,
+                text_h,
+                text_w,
+                &split.right_group,
+                reverse_print,
+            )?;
+        }
+        if let Some(rg) = &split.right_guard {
+            self.emit_hri_segment(
+                x,
+                y,
+                orientation,
+                sym_w + pad,
+                text_ly,
+                sym_w,
+                total_h,
+                font_char,
+                text_h,
+                text_w,
+                rg,
+                reverse_print,
+            )?;
+        }
         Ok(())
     }
 }
@@ -1522,35 +1813,56 @@ impl ZplForgeBackend for PdfNativeBackend {
         module_width: u32,
         interpretation_line: char,
         interpretation_line_above: char,
-        _check_digit: char,
-        _mode: char,
+        check_digit: char,
+        mode: char,
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let (clean_data, code_set) = super::code128_code_set(data);
-
-        let mut h = HashMap::new();
-        h.insert(
-            EncodeHintType::FORCE_CODE_SET,
-            EncodeHintValue::ForceCodeSet(code_set.to_string()),
-        );
-        let hints = Some(EncodeHints::from(h));
-
-        self.draw_1d_barcode(
+        self.draw_code128_with_config(
             x,
             y,
-            orientation,
-            height,
-            module_width,
-            // Code 128 is a four-width symbology; ^BY's ratio does not apply.
-            0.0,
-            clean_data,
-            BarcodeFormat::CODE_128,
+            Code128Config {
+                orientation,
+                height,
+                module_width,
+                ratio: 3.0,
+                interpretation_line,
+                interpretation_line_above,
+                check_digit,
+                mode,
+            },
+            data,
             reverse_print,
-            interpretation_line,
-            interpretation_line_above,
-            hints,
-            code_set,
+        )
+    }
+
+    fn draw_code128_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Code128Config,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mw = cfg.module_width.max(1);
+        super::validate_raster_dimensions(mw, cfg.height)?;
+        let mut h = ParamsHash::new();
+        h.write_char(cfg.orientation);
+        h.write_char(cfg.interpretation_line);
+        h.write_char(cfg.interpretation_line_above);
+        h.write_char(cfg.check_digit);
+        h.write_char(cfg.mode);
+        let key = CacheKey::new(CACHE_CODE128, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_code128(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            mw as f64,
+            cfg.height as f64,
+            mw as f64,
+            reverse_print,
         )
     }
 
@@ -1561,40 +1873,36 @@ impl ZplForgeBackend for PdfNativeBackend {
         x: u32,
         y: u32,
         orientation: char,
-        _model: u32,
+        model: u32,
         magnification: u32,
         error_correction: char,
-        _mask: u32,
+        mask: u32,
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let (ec, payload) = super::qr_field_data(data, error_correction);
-        let level = match ec {
-            'L' => "L",
-            'Q' => "Q",
-            'H' => "H",
-            _ => "M",
-        };
-
-        let mut hints = HashMap::new();
-        hints.insert(
-            EncodeHintType::ERROR_CORRECTION,
-            EncodeHintValue::ErrorCorrection(level.to_string()),
-        );
-        let hints: EncodeHints = hints.into();
-
-        let bit_matrix = barcode_cache::encode_cached(
-            BarcodeFormat::QR_CODE,
-            payload,
-            &format!("ec:{}", level),
-            Some(&hints),
-        )?;
-
         let mag = max(magnification, 1);
+        let mask_opt = (mask <= 7).then_some(mask);
+        let mut h = ParamsHash::new();
+        h.write_char(error_correction);
+        h.write_u32(model);
+        h.write_opt_u32(mask_opt);
+        let key = CacheKey::new(CACHE_QRCODE, h.finish(), data);
+        let encoded = get_or_encode(key, || {
+            barcodes::encode_qrcode(error_correction, model, mag, mask_opt, data)
+        })?;
         let y = y
             .checked_add(super::QR_ORIGIN_Y_OFFSET)
             .ok_or_else(|| ZplError::BackendError("QR origin coordinates overflow".into()))?;
-        self.fill_matrix_cells(x, y, orientation, mag, mag, &bit_matrix, reverse_print)
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            orientation,
+            mag as f64,
+            mag as f64,
+            mag as f64,
+            reverse_print,
+        )
     }
 
     // ── Data Matrix barcode ────────────────────────────────────────
@@ -1608,18 +1916,52 @@ impl ZplForgeBackend for PdfNativeBackend {
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        // Match Zebra's square default rather than rxing's smallest-fit
-        // rectangle. See the PNG backend for the measured module counts.
-        let hints = EncodeHints {
-            DataMatrixShape: Some(SymbolShapeHint::FORCE_SQUARE),
-            ..Default::default()
-        };
+        self.draw_datamatrix_with_config(
+            x,
+            y,
+            DataMatrixConfig {
+                orientation,
+                module_size,
+                quality: 200,
+                columns: None,
+                rows: None,
+                format_id: None,
+                escape_char: None,
+                aspect_ratio: Some(1),
+            },
+            data,
+            reverse_print,
+        )
+    }
 
-        let bit_matrix =
-            barcode_cache::encode_cached(BarcodeFormat::DATA_MATRIX, data, "sq", Some(&hints))?;
-
-        let m = max(module_size, 1);
-        self.fill_matrix_cells(x, y, orientation, m, m, &bit_matrix, reverse_print)
+    fn draw_datamatrix_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: DataMatrixConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let m = max(cfg.module_size, 1);
+        let mut h = ParamsHash::new();
+        h.write_u32(cfg.quality);
+        h.write_opt_u32(cfg.columns);
+        h.write_opt_u32(cfg.rows);
+        h.write_opt_u32(cfg.format_id);
+        h.write_opt_char(cfg.escape_char);
+        h.write_opt_u32(cfg.aspect_ratio);
+        let key = CacheKey::new(CACHE_DATAMATRIX, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_datamatrix(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            m as f64,
+            m as f64,
+            m as f64,
+            reverse_print,
+        )
     }
 
     // ── PDF417 barcode ─────────────────────────────────────────────
@@ -1635,41 +1977,74 @@ impl ZplForgeBackend for PdfNativeBackend {
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let ec = security_level.min(8);
-        let hints = EncodeHints {
-            ErrorCorrection: Some(ec.to_string()),
-            Pdf417Compaction: Some(PDF417_TEXT_COMPACTION.to_string()),
-            Pdf417Dimensions: Some(super::pdf417_dimensions(None, None)),
-            ..Default::default()
-        };
-
-        let bit_matrix = barcode_cache::encode_cached(
-            BarcodeFormat::PDF_417,
+        self.draw_pdf417_with_config(
+            x,
+            y,
+            Pdf417Config {
+                orientation,
+                row_height,
+                module_width,
+                security_level,
+                columns: None,
+                rows: None,
+                truncate: false,
+            },
             data,
-            &format!("ec:{ec}:c1:t"),
-            Some(&hints),
-        )?;
-        let bit_matrix = super::pdf417_descale(&bit_matrix)?;
-
-        let cw = max(module_width, 1);
-        let ch = max(row_height, 1);
-        self.fill_matrix_cells(x, y, orientation, cw, ch, &bit_matrix, reverse_print)
+            reverse_print,
+        )
     }
+
+    fn draw_pdf417_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Pdf417Config,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let cw = max(cfg.module_width, 1);
+        let ch = max(cfg.row_height, 1);
+        let mut h = ParamsHash::new();
+        h.write_u32(cfg.security_level);
+        h.write_opt_u32(cfg.columns);
+        h.write_opt_u32(cfg.rows);
+        h.write_bool(cfg.truncate);
+        let key = CacheKey::new(CACHE_PDF417, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_pdf417(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            cw as f64,
+            ch as f64,
+            ch as f64,
+            reverse_print,
+        )
+    }
+
+    // ── MicroPDF417 barcode ────────────────────────────────────────
 
     fn draw_micropdf417(
         &mut self,
-        _x: u32,
-        _y: u32,
-        _orientation: char,
-        _height: u32,
-        _mode: u32,
-        _data: &str,
-        _reverse_print: bool,
+        x: u32,
+        y: u32,
+        orientation: char,
+        height: u32,
+        mode: u32,
+        data: &str,
+        reverse_print: bool,
     ) -> ZplResult<()> {
-        Err(ZplError::BackendError(
-            "MicroPDF417 is not supported by the native PDF backend".into(),
-        ))
+        let cw = 2.0;
+        let ch = max(height, 1) as f64;
+        let mut h = ParamsHash::new();
+        h.write_u32(mode);
+        let key = CacheKey::new(CACHE_MICROPDF417, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_micropdf417(mode, data))?;
+        self.render_encoded_barcode(&encoded, x, y, orientation, cw, ch, ch, reverse_print)
     }
+
+    // ── Aztec code ─────────────────────────────────────────────────
 
     fn draw_aztec_code(
         &mut self,
@@ -1680,9 +2055,55 @@ impl ZplForgeBackend for PdfNativeBackend {
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let bit_matrix = barcode_cache::encode_cached(BarcodeFormat::AZTEC, data, "", None)?;
-        let m = max(magnification, 1);
-        self.fill_matrix_cells(x, y, orientation, m, m, &bit_matrix, reverse_print)
+        self.draw_aztec_with_config(
+            x,
+            y,
+            AztecConfig {
+                orientation,
+                magnification,
+                extended_channel: false,
+                ecc_percent: 23,
+                menu_symbol: false,
+                symbols_count: 1,
+                id_field: None,
+            },
+            data,
+            reverse_print,
+        )
+    }
+
+    fn draw_aztec_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: AztecConfig<'_>,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let m = max(cfg.magnification, 1);
+        let mut h = ParamsHash::new();
+        h.write_bool(cfg.extended_channel);
+        h.write_u32(cfg.ecc_percent);
+        h.write_bool(cfg.menu_symbol);
+        h.write_u32(cfg.symbols_count);
+        if let Some(id) = cfg.id_field {
+            h.write_bytes(&[1]);
+            h.write_bytes(id.as_bytes());
+        } else {
+            h.write_bytes(&[0]);
+        }
+        let key = CacheKey::new(CACHE_AZTEC, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_aztec(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            m as f64,
+            m as f64,
+            m as f64,
+            reverse_print,
+        )
     }
 
     // ── Code 39 barcode ────────────────────────────────────────────
@@ -1692,7 +2113,7 @@ impl ZplForgeBackend for PdfNativeBackend {
         x: u32,
         y: u32,
         orientation: char,
-        _check_digit: char,
+        check_digit: char,
         height: u32,
         module_width: u32,
         ratio: f32,
@@ -1701,24 +2122,46 @@ impl ZplForgeBackend for PdfNativeBackend {
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        self.draw_1d_barcode(
+        let mw = module_width.max(1);
+        super::validate_raster_dimensions(mw, height)?;
+        if !ratio.is_finite()
+            || ratio <= 0.0
+            || ((mw as f32) * ratio).round() > super::MAX_IMAGE_DIMENSION as f32
+        {
+            return Err(ZplError::BackendError(
+                "Invalid barcode wide:narrow ratio".into(),
+            ));
+        }
+        let mut h = ParamsHash::new();
+        h.write_char(orientation);
+        h.write_char(check_digit);
+        h.write_f32(ratio);
+        h.write_char(interpretation_line);
+        h.write_char(interpretation_line_above);
+        let key = CacheKey::new(CACHE_CODE39, h.finish(), data);
+        let encoded = get_or_encode(key, || {
+            barcodes::rxing_adapter::encode_code39(
+                orientation,
+                check_digit,
+                ratio,
+                interpretation_line,
+                interpretation_line_above,
+                data,
+            )
+        })?;
+        self.render_encoded_barcode(
+            &encoded,
             x,
             y,
             orientation,
-            height,
-            module_width,
-            ratio,
-            data,
-            BarcodeFormat::CODE_39,
+            mw as f64,
+            height as f64,
+            mw as f64,
             reverse_print,
-            interpretation_line,
-            interpretation_line_above,
-            None,
-            "",
         )
     }
 
-    // ── generic 1-D barcodes (EAN-13, UPC-A, ITF, Code 93) ────────
+    // ── generic 1-D barcodes ───────────────────────────────────────
 
     fn draw_barcode_1d(
         &mut self,
@@ -1735,107 +2178,206 @@ impl ZplForgeBackend for PdfNativeBackend {
         data: &str,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        super::validate_raster_dimensions(module_width.max(1), height)?;
-        // MSI and POSTNET have no rxing writer; both are encoded natively.
-        match kind {
-            Barcode1DKind::Msi => {
-                let narrow = module_width.max(1);
-                let wide = ((narrow as f32) * ratio).round().max(narrow as f32 + 1.0);
-                if !ratio.is_finite() || ratio <= 0.0 || wide > super::MAX_IMAGE_DIMENSION as f32 {
-                    return Err(ZplError::BackendError(
-                        "Invalid MSI wide:narrow ratio".into(),
-                    ));
-                }
-                let wide = wide as u32;
-                let check = symbology::MsiCheck::from_zpl(check_digit);
-                let check_digits = match check {
-                    symbology::MsiCheck::None => 0,
-                    symbology::MsiCheck::Mod10 => 1,
-                    symbology::MsiCheck::Mod10Twice => 2,
-                    symbology::MsiCheck::Mod11Mod10 => {
-                        let digits = data
-                            .bytes()
-                            .filter(u8::is_ascii_digit)
-                            .map(|byte| byte - b'0');
-                        if symbology::msi_mod11(digits) == 10 {
-                            3
-                        } else {
-                            2
-                        }
-                    }
-                };
-                let digit_count =
-                    u32::try_from(data.bytes().filter(|byte| byte.is_ascii_digit()).count())
-                        .map_err(|_| ZplError::BackendError("MSI digit count overflows".into()))?
-                        .checked_add(check_digits)
-                        .ok_or_else(|| {
-                            ZplError::BackendError("MSI digit count overflows".into())
-                        })?;
-                // Four narrow/wide pairs per digit; the frame adds 3 narrow
-                // and 2 wide elements. Bound the exact width before encoding.
-                let digit_width = narrow
-                    .checked_add(wide)
-                    .and_then(|width| width.checked_mul(4))
-                    .ok_or_else(|| ZplError::BackendError("MSI digit width overflows".into()))?;
-                let frame_width = narrow
-                    .checked_mul(3)
-                    .and_then(|width| width.checked_add(wide.checked_mul(2)?))
-                    .ok_or_else(|| ZplError::BackendError("MSI frame width overflows".into()))?;
-                let full_w = digit_count
-                    .checked_mul(digit_width)
-                    .and_then(|width| width.checked_add(frame_width))
-                    .ok_or_else(|| ZplError::BackendError("MSI width overflows".into()))?;
-                let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
-                    (height, full_w)
-                } else {
-                    (full_w, height)
-                };
-                Self::validate_barcode_bounds(x, y, draw_w, draw_h)?;
-                let elements = symbology::msi_elements(data, check, module_width, ratio);
-                let text = symbology::msi_text(data, check);
-                return self.draw_elements(
-                    x,
-                    y,
-                    orientation,
-                    height,
-                    module_width,
-                    &elements,
-                    reverse_print,
-                    interpretation_line,
-                    interpretation_line_above,
-                    &text,
-                );
-            }
-            Barcode1DKind::Postnet => {
-                return self.draw_postnet(
-                    x,
-                    y,
-                    orientation,
-                    height,
-                    module_width,
-                    data,
-                    reverse_print,
-                    interpretation_line,
-                    interpretation_line_above,
-                );
-            }
-            _ => {}
-        }
-
-        self.draw_1d_barcode(
+        self.draw_barcode_1d_with_config(
             x,
             y,
-            orientation,
-            height,
-            module_width,
-            ratio,
+            Barcode1DConfig {
+                kind,
+                orientation,
+                height,
+                module_width,
+                ratio,
+                check_digit,
+                print_check_digit: 'Y',
+                interpretation_line,
+                interpretation_line_above,
+                start_char: 'A',
+                stop_char: 'A',
+            },
             data,
-            barcode_1d_format(kind),
             reverse_print,
-            interpretation_line,
-            interpretation_line_above,
-            None,
-            "",
+        )
+    }
+
+    fn draw_barcode_1d_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Barcode1DConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mw = cfg.module_width.max(1);
+        super::validate_raster_dimensions(mw, cfg.height)?;
+        if !cfg.ratio.is_finite() || cfg.ratio <= 0.0 {
+            return Err(ZplError::BackendError(
+                "Invalid barcode wide:narrow ratio".into(),
+            ));
+        }
+        let mut h = ParamsHash::new();
+        h.write_bytes(&[barcode_1d_kind_tag(cfg.kind)]);
+        h.write_char(cfg.orientation);
+        h.write_f32(cfg.ratio);
+        h.write_char(cfg.check_digit);
+        h.write_char(cfg.print_check_digit);
+        h.write_char(cfg.interpretation_line);
+        h.write_char(cfg.interpretation_line_above);
+        h.write_char(cfg.start_char);
+        h.write_char(cfg.stop_char);
+        let key = CacheKey::new(CACHE_BARCODE_1D, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_barcode_1d(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            mw as f64,
+            cfg.height as f64,
+            mw as f64,
+            reverse_print,
+        )
+    }
+
+    // ── GS1 DataBar / RSS (^BR) ────────────────────────────────────
+
+    fn draw_gs1_databar(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Gs1DataBarConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mag = cfg.magnification.max(1);
+        let bh = cfg.height.max(1);
+        let mut h = ParamsHash::new();
+        h.write_u32(cfg.symbology_type);
+        h.write_u32(cfg.separator_height);
+        h.write_u32(cfg.segment_width);
+        let key = CacheKey::new(CACHE_GS1_DATABAR, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_gs1_databar(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            mag as f64,
+            bh as f64,
+            mag as f64,
+            reverse_print,
+        )
+    }
+
+    // ── CODABLOCK-F (^BB) ──────────────────────────────────────────
+
+    fn draw_codablock(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: CodablockConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mw = cfg.module_width.max(1);
+        let rh = cfg.row_height.max(1);
+        let mut h = ParamsHash::new();
+        h.write_u32(rh);
+        h.write_u32(mw);
+        h.write_char(cfg.security);
+        h.write_opt_u32(cfg.columns);
+        h.write_opt_u32(cfg.rows);
+        h.write_char(cfg.mode);
+        let key = CacheKey::new(CACHE_CODABLOCK, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_codablock(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            mw as f64,
+            rh as f64,
+            rh as f64,
+            reverse_print,
+        )
+    }
+
+    // ── Code 49 (^B4) ──────────────────────────────────────────────
+
+    fn draw_code49(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Code49Config,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mw = cfg.module_width.max(1);
+        let rh = cfg.row_height.max(1);
+        let mut h = ParamsHash::new();
+        h.write_char(cfg.orientation);
+        h.write_char(cfg.interpretation_line);
+        h.write_char(cfg.mode);
+        let key = CacheKey::new(CACHE_CODE49, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_code49(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            mw as f64,
+            rh as f64,
+            rh as f64,
+            reverse_print,
+        )
+    }
+
+    // ── UPS MaxiCode (^BD) ─────────────────────────────────────────
+
+    fn draw_maxicode(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: MaxiCodeConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let mut h = ParamsHash::new();
+        h.write_u32(cfg.mode);
+        h.write_u32(cfg.symbol_number);
+        h.write_u32(cfg.total_symbols);
+        let key = CacheKey::new(CACHE_MAXICODE, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_maxicode(&cfg, data))?;
+        self.render_encoded_barcode(&encoded, x, y, 'N', 1.0, 1.0, 1.0, reverse_print)
+    }
+
+    // ── TLC39 composite (^BT) ──────────────────────────────────────
+
+    fn draw_tlc39(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Tlc39Config,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        let unit = cfg.mpdf_width.max(1);
+        let mut h = ParamsHash::new();
+        h.write_u32(cfg.c39_width);
+        h.write_f32(cfg.c39_ratio);
+        h.write_u32(cfg.c39_height);
+        h.write_u32(cfg.mpdf_width);
+        h.write_u32(cfg.mpdf_row_height);
+        let key = CacheKey::new(CACHE_TLC39, h.finish(), data);
+        let encoded = get_or_encode(key, || barcodes::encode_tlc39(&cfg, data))?;
+        self.render_encoded_barcode(
+            &encoded,
+            x,
+            y,
+            cfg.orientation,
+            unit as f64,
+            cfg.mpdf_row_height.max(1) as f64,
+            cfg.mpdf_row_height.max(1) as f64,
+            reverse_print,
         )
     }
 
@@ -2255,5 +2797,241 @@ mod tests {
         assert!(s.starts_with("q\n1 1 1 rg\n0 0 "));
         assert!(s.matches("/GS_Diff gs\n").count() >= 3); // text + barcode bars + HRI
         assert!(!s.contains("7 Tr")); // no clipping mode 7 needed
+    }
+
+    #[test]
+    fn hexgrid_emits_vector_hexagons_and_bullseye_even_odd() {
+        let mut b = new_pdf(400, 400);
+        let mut grid = HexGrid::new(30, 33, true);
+        grid.set(0, 0, true);
+        grid.set(1, 0, true); // odd row (offset by +0.5 pitch)
+        let encoded = EncodedBarcode {
+            geometry: BarcodeGeometry::HexGrid(grid),
+            hri: None,
+        };
+        b.render_encoded_barcode(&encoded, 20, 20, 'N', 1.0, 1.0, 1.0, true)
+            .unwrap();
+        let s = String::from_utf8_lossy(&b.content);
+        // 2 hexagons: 2 * 5 `l` edges + 2 `h` closes
+        assert_eq!(s.matches(" l\n").count(), 10);
+        // 3 concentric bullseye rings (6 circles) filled with even-odd `f*`
+        assert_eq!(s.matches(" c\n").count(), 24);
+        assert!(s.contains("\nf*\n"));
+        assert!(s.contains("/GS_Diff gs\n"));
+        // Odd row x-origin must be shifted right by +0.5 pitch (approx 1.18 pt)
+        let m_lines: Vec<f64> = s
+            .lines()
+            .filter_map(|line| line.strip_suffix(" m"))
+            .filter_map(|coords| coords.split_whitespace().next()?.parse().ok())
+            .collect();
+        assert!(m_lines.len() >= 2);
+        let pitch_x = 72.0 / 30.5;
+        assert!(((m_lines[1] - m_lines[0]) - 0.5 * pitch_x).abs() < 0.01);
+    }
+
+    #[test]
+    fn stacked_rows_render_each_row_at_scaled_y_and_height() {
+        let mut b = new_pdf(400, 400);
+        let encoded = EncodedBarcode {
+            geometry: BarcodeGeometry::StackedRows {
+                rows: vec![
+                    StackedRow {
+                        y_modules: 0.0,
+                        height_modules: 5.0,
+                        bars: vec![LinearBar {
+                            x: 0.0,
+                            width: 2.0,
+                            kind: BarKind::Normal,
+                        }],
+                        total_modules: 10.0,
+                    },
+                    StackedRow {
+                        y_modules: 6.0,
+                        height_modules: 4.0,
+                        bars: vec![LinearBar {
+                            x: 3.0,
+                            width: 2.0,
+                            kind: BarKind::Normal,
+                        }],
+                        total_modules: 10.0,
+                    },
+                ],
+            },
+            hri: None,
+        };
+        b.render_encoded_barcode(&encoded, 10, 10, 'N', 2.0, 10.0, 10.0, false)
+            .unwrap();
+        let s = String::from_utf8_lossy(&b.content);
+        assert_eq!(s.matches(" re\n").count(), 2);
+    }
+
+    #[test]
+    fn bitgrid_merges_horizontal_runs() {
+        let mut b = new_pdf(200, 200);
+        let mut grid = BitGrid::new(10, 2);
+        for gx in 0..8 {
+            grid.set(gx, 0, true);
+        }
+        grid.set(0, 1, true);
+        grid.set(1, 1, true);
+        grid.set(5, 1, true);
+        let set_cells = 11;
+        let encoded = EncodedBarcode {
+            geometry: BarcodeGeometry::BitGrid(grid),
+            hri: None,
+        };
+        b.render_encoded_barcode(&encoded, 10, 10, 'N', 3.0, 3.0, 3.0, false)
+            .unwrap();
+        let s = String::from_utf8_lossy(&b.content);
+        let re_count = s.matches(" re\n").count();
+        assert_eq!(re_count, 3);
+        assert!(re_count < set_cells);
+    }
+
+    #[test]
+    fn hri_rotates_with_orientation_and_above_anchors_at_y() {
+        // g=Y (above) at y=50: HRI must sit at y=50, bars shifted DOWN by text_h + gap.
+        let mut b = new_pdf(400, 400);
+        b.draw_code128(20, 50, 'N', 40, 2, 'Y', 'Y', 'N', 'N', "AB12", false)
+            .unwrap();
+        let s = String::from_utf8_lossy(&b.content);
+        // Extract first bar rect top in PDF y, and text baseline y from Tm.
+        let re_vals: Vec<f64> = s
+            .lines()
+            .find_map(|l| l.strip_suffix(" re"))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let bar_top_pdf = re_vals[1] + re_vals[3];
+        let tm_vals: Vec<f64> = s
+            .lines()
+            .find_map(|l| l.strip_suffix(" Tm"))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let text_baseline_pdf = tm_vals[5];
+        // Text above bars => baseline > bar_top in PDF coordinates (Y-up).
+        assert!(text_baseline_pdf > bar_top_pdf);
+        // Bars must be shifted down by text_h (18) + gap (6) = 24 dots from y=50.
+        let expected_bar_top_pdf = b.height_pt - b.d2pt(50.0 + 24.0);
+        assert!((bar_top_pdf - expected_bar_top_pdf).abs() < 0.05);
+
+        // Orientation 'R': Tm must be rotated 90° CW ([0, -em_x, em_y, 0, ...]).
+        let mut br = new_pdf(400, 400);
+        br.draw_code128(20, 20, 'R', 40, 2, 'Y', 'N', 'N', 'N', "AB12", false)
+            .unwrap();
+        let sr = String::from_utf8_lossy(&br.content);
+        let tm_r: Vec<f64> = sr
+            .lines()
+            .find_map(|l| l.strip_suffix(" Tm"))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        assert_eq!(tm_r[0], 0.0);
+        assert!(tm_r[1] < 0.0);
+        assert!(tm_r[2] > 0.0);
+        assert_eq!(tm_r[3], 0.0);
+
+        // Orientation 'B': Tm must be rotated 270° CW ([0, em_x, -em_y, 0, ...]).
+        let mut bb = new_pdf(400, 400);
+        bb.draw_code128(20, 20, 'B', 40, 2, 'Y', 'N', 'N', 'N', "AB12", false)
+            .unwrap();
+        let sb = String::from_utf8_lossy(&bb.content);
+        let tm_b: Vec<f64> = sb
+            .lines()
+            .find_map(|l| l.strip_suffix(" Tm"))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        assert_eq!(tm_b[0], 0.0);
+        assert!(tm_b[1] > 0.0);
+        assert!(tm_b[2] < 0.0);
+        assert_eq!(tm_b[3], 0.0);
+    }
+
+    #[test]
+    fn postal_orientation_parity_short_bars() {
+        let bars = vec![
+            PostalBar {
+                x_modules: 0.0,
+                width_modules: 1.0,
+                height: PostalBarHeight::Full,
+            },
+            PostalBar {
+                x_modules: 2.4,
+                width_modules: 1.0,
+                height: PostalBarHeight::Half,
+            },
+        ];
+        let enc = EncodedBarcode {
+            geometry: BarcodeGeometry::Postal {
+                bars,
+                total_width_modules: 3.4,
+            },
+            hri: None,
+        };
+        // 'R': short bar must sit on the LEFT edge (x == base_x).
+        let mut br = new_pdf(200, 200);
+        br.render_encoded_barcode(&enc, 20, 20, 'R', 2.0, 50.0, 2.0, false)
+            .unwrap();
+        let sr = String::from_utf8_lossy(&br.content);
+        let rects_r: Vec<Vec<f64>> = sr
+            .lines()
+            .filter_map(|l| l.strip_suffix(" re"))
+            .map(|l| l.split_whitespace().map(|t| t.parse().unwrap()).collect())
+            .collect();
+        assert_eq!(rects_r.len(), 2);
+        assert!((rects_r[1][0] - br.d2pt(20.0)).abs() < 0.05);
+        assert!((rects_r[1][2] - br.d2pt(20.0)).abs() < 0.05); // 0.4 * 50 = 20 dots wide
+
+        // 'B': short bar must sit on the RIGHT edge (x + w == base_x + 50).
+        let mut bb = new_pdf(200, 200);
+        bb.render_encoded_barcode(&enc, 20, 20, 'B', 2.0, 50.0, 2.0, false)
+            .unwrap();
+        let sb = String::from_utf8_lossy(&bb.content);
+        let rects_b: Vec<Vec<f64>> = sb
+            .lines()
+            .filter_map(|l| l.strip_suffix(" re"))
+            .map(|l| l.split_whitespace().map(|t| t.parse().unwrap()).collect())
+            .collect();
+        assert_eq!(rects_b.len(), 2);
+        assert!((rects_b[1][0] + rects_b[1][2] - bb.d2pt(70.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn ean13_guard_bars_extend_and_split_hri() {
+        let mut b = new_pdf(400, 300);
+        b.draw_barcode_1d(
+            Barcode1DKind::Ean13,
+            50,
+            20,
+            'N',
+            60,
+            2,
+            2.0,
+            'N',
+            'Y',
+            'N',
+            "590123412345",
+            false,
+        )
+        .unwrap();
+        let s = String::from_utf8_lossy(&b.content);
+        // Should emit 3 split HRI Tj operators (left guard, left group, right group).
+        assert_eq!(s.matches(" Tj\n").count(), 3);
+        // Guard bars must be taller than normal bars (60 dots + 10 dot guard ext = 70 dots).
+        let heights: Vec<f64> = s
+            .lines()
+            .filter_map(|l| l.strip_suffix(" re"))
+            .map(|l| l.split_whitespace().nth(3).unwrap().parse().unwrap())
+            .collect();
+        let min_h = heights.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_h = heights.iter().copied().fold(0.0_f64, f64::max);
+        assert!((min_h - b.d2pt(60.0)).abs() < 0.05);
+        assert!((max_h - b.d2pt(70.0)).abs() < 0.05);
     }
 }

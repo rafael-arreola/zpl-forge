@@ -20,6 +20,10 @@ mod intr;
 mod state;
 
 pub use backend::ZplForgeBackend;
-pub use common::{Barcode1DKind, Resolution, TextBlock, Unit, ZplInstruction};
+pub use common::{
+    AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code49Config, Code128Config,
+    DataMatrixConfig, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Resolution, TextBlock,
+    Tlc39Config, Unit, ZplInstruction,
+};
 pub use engine::ZplEngine;
 pub use font::FontManager;

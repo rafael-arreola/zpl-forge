@@ -411,6 +411,12 @@ fn flush_field(
             | Command::QRCode { .. }
             | Command::Code39 { .. }
             | Command::Barcode1D { .. }
+            | Command::Codabar { .. }
+            | Command::Msi { .. }
+            | Command::Codablock { .. }
+            | Command::Code49 { .. }
+            | Command::MaxiCode { .. }
+            | Command::Tlc39 { .. }
             | Command::DataMatrix { .. }
             | Command::Pdf417 { .. }
             | Command::MicroPdf417 { .. }
@@ -1133,17 +1139,27 @@ fn emit_standard_command(out: &mut String, cmd: &Command, custom_line_is_white: 
                 Barcode1DKind::UpcE => "^B9",
                 Barcode1DKind::Interleaved2of5 => "^B2",
                 Barcode1DKind::Code93 => "^BA",
-                Barcode1DKind::Codabar => "^BB",
+                Barcode1DKind::Codabar => "^BK",
                 Barcode1DKind::Msi => "^BM",
                 Barcode1DKind::Postnet => "^BZ",
                 Barcode1DKind::Extension25 => "^BS",
                 Barcode1DKind::GS1DataBar => "^BR",
+                Barcode1DKind::Code11 => "^B1",
+                Barcode1DKind::Planet => "^B5",
+                Barcode1DKind::Industrial2of5 => "^BI",
+                Barcode1DKind::Standard2of5 => "^BJ",
+                Barcode1DKind::Logmars => "^BL",
+                Barcode1DKind::Plessey => "^BP",
             };
             out.push_str(tag);
             match kind {
-                // `^B8`, `^BZ`, and `^BS` take 4 parameters (`o,h,f,g`); their
-                // parser synthesizes `check_digit` internally.
-                Barcode1DKind::Ean8 | Barcode1DKind::Postnet | Barcode1DKind::Extension25 => {
+                // `^B8`, `^BZ`, `^BS`, `^B5`, `^BI`, and `^BJ` take 4 parameters (`o,h,f,g`).
+                Barcode1DKind::Ean8
+                | Barcode1DKind::Postnet
+                | Barcode1DKind::Extension25
+                | Barcode1DKind::Planet
+                | Barcode1DKind::Industrial2of5
+                | Barcode1DKind::Standard2of5 => {
                     push_opt_params(
                         out,
                         false,
@@ -1155,8 +1171,20 @@ fn emit_standard_command(out: &mut String, cmd: &Command, custom_line_is_white: 
                         ],
                     );
                 }
-                // `^BM` places `check_digit` before `height` (`o,c,h,f,g`).
-                Barcode1DKind::Msi => {
+                // `^BL` takes 3 parameters (`o,h,g`).
+                Barcode1DKind::Logmars => {
+                    push_opt_params(
+                        out,
+                        false,
+                        &[
+                            opt_char(*orientation),
+                            opt_u32(*height),
+                            opt_char(*interpretation_line_above),
+                        ],
+                    );
+                }
+                // `^BM`, `^B1`, and `^BP` place `check_digit` before `height` (`o,e,h,f,g`).
+                Barcode1DKind::Msi | Barcode1DKind::Code11 | Barcode1DKind::Plessey => {
                     push_opt_params(
                         out,
                         false,
@@ -1183,6 +1211,136 @@ fn emit_standard_command(out: &mut String, cmd: &Command, custom_line_is_white: 
                     );
                 }
             }
+        }
+
+        Command::Codabar {
+            orientation,
+            check_digit,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            start_char,
+            stop_char,
+        } => {
+            out.push_str("^BK");
+            push_opt_params(
+                out,
+                false,
+                &[
+                    opt_char(*orientation),
+                    opt_char(*check_digit),
+                    opt_u32(*height),
+                    opt_char(*interpretation_line),
+                    opt_char(*interpretation_line_above),
+                    opt_char(*start_char),
+                    opt_char(*stop_char),
+                ],
+            );
+        }
+
+        Command::Msi {
+            orientation,
+            check_digit,
+            height,
+            interpretation_line,
+            interpretation_line_above,
+            print_check_digit,
+        } => {
+            out.push_str("^BM");
+            push_opt_params(
+                out,
+                false,
+                &[
+                    opt_char(*orientation),
+                    opt_char(*check_digit),
+                    opt_u32(*height),
+                    opt_char(*interpretation_line),
+                    opt_char(*interpretation_line_above),
+                    opt_char(*print_check_digit),
+                ],
+            );
+        }
+
+        Command::Codablock {
+            orientation,
+            height,
+            security,
+            columns,
+            rows,
+            mode,
+        } => {
+            out.push_str("^BB");
+            push_opt_params(
+                out,
+                false,
+                &[
+                    opt_char(*orientation),
+                    opt_u32(*height),
+                    opt_char(*security),
+                    opt_u32(*columns),
+                    opt_u32(*rows),
+                    opt_char(*mode),
+                ],
+            );
+        }
+
+        Command::Code49 {
+            orientation,
+            height,
+            interpretation_line,
+            mode,
+        } => {
+            out.push_str("^B4");
+            push_opt_params(
+                out,
+                false,
+                &[
+                    opt_char(*orientation),
+                    opt_u32(*height),
+                    opt_char(*interpretation_line),
+                    opt_char(*mode),
+                ],
+            );
+        }
+
+        Command::MaxiCode {
+            mode,
+            symbol_number,
+            total_symbols,
+        } => {
+            out.push_str("^BD");
+            push_opt_params(
+                out,
+                false,
+                &[
+                    opt_u32(*mode),
+                    opt_u32(*symbol_number),
+                    opt_u32(*total_symbols),
+                ],
+            );
+        }
+
+        Command::Tlc39 {
+            orientation,
+            c39_width,
+            c39_ratio,
+            c39_height,
+            mpdf_width,
+            mpdf_row_height,
+        } => {
+            out.push_str("^BT");
+            push_opt_params(
+                out,
+                false,
+                &[
+                    opt_char(*orientation),
+                    opt_u32(*c39_width),
+                    opt_f32(*c39_ratio),
+                    opt_u32(*c39_height),
+                    opt_u32(*mpdf_width),
+                    opt_u32(*mpdf_row_height),
+                ],
+            );
         }
 
         Command::DataMatrix {

@@ -49,6 +49,8 @@ pub struct ZplInstructionState {
     pub is_typeset: bool,
     /// Tracks whether the immediately preceding command was `^FX`.
     pub just_saw_comment: bool,
+    /// Symbology-specific barcode parameters captured before `^FS`.
+    pub barcode_extra: BarcodeExtra,
 }
 
 impl Default for ZplInstructionState {
@@ -76,6 +78,7 @@ impl Default for ZplInstructionState {
             charset: 0,
             is_typeset: false,
             just_saw_comment: false,
+            barcode_extra: BarcodeExtra::default(),
         }
     }
 }
@@ -107,6 +110,7 @@ impl ZplInstructionState {
         self.hex_escape = None;
         self.is_typeset = false;
         self.just_saw_comment = false;
+        self.barcode_extra = BarcodeExtra::default();
     }
 
     /// Resets all label-scoped state on `^XA` / `^XZ` for clean multi-label isolation.
@@ -205,6 +209,52 @@ impl Default for ZplInstructionFont {
     }
 }
 
+/// Symbology-specific parameters retained across a barcode field until `^FS`.
+#[derive(Default)]
+pub struct BarcodeExtra {
+    // 1D extras (`^BM`, `^BK`, `^B9`, `^BU`)
+    pub print_check_digit: Option<char>,
+    pub start_char: Option<char>,
+    pub stop_char: Option<char>,
+    // PDF417 (`^B7`)
+    pub pdf_columns: Option<u32>,
+    pub pdf_rows: Option<u32>,
+    pub pdf_truncate: bool,
+    // Data Matrix (`^BX`)
+    pub dm_quality: u32,
+    pub dm_columns: Option<u32>,
+    pub dm_rows: Option<u32>,
+    pub dm_format_id: Option<u32>,
+    pub dm_escape_char: Option<char>,
+    pub dm_aspect_ratio: Option<u32>,
+    // Aztec (`^B0` / `^BO`)
+    pub aztec_extended_channel: bool,
+    pub aztec_ecc_percent: u32,
+    pub aztec_menu_symbol: bool,
+    pub aztec_symbols_count: u32,
+    pub aztec_id_field: Option<String>,
+    // GS1 DataBar (`^BR`)
+    pub databar_type: u32,
+    pub databar_magnification: u32,
+    pub databar_separator_height: u32,
+    pub databar_segment_width: u32,
+    // Codablock (`^BB`)
+    pub cb_security: char,
+    pub cb_columns: Option<u32>,
+    pub cb_rows: Option<u32>,
+    pub cb_mode: char,
+    // MaxiCode (`^BD`)
+    pub maxi_mode: u32,
+    pub maxi_symbol_number: u32,
+    pub maxi_total_symbols: u32,
+    // TLC39 (`^BT`)
+    pub tlc_c39_width: u32,
+    pub tlc_c39_ratio: f32,
+    pub tlc_c39_height: u32,
+    pub tlc_mpdf_width: u32,
+    pub tlc_mpdf_row_height: u32,
+}
+
 /// Supported instruction types for rendering.
 #[allow(dead_code)]
 pub enum ZplInstructionType {
@@ -228,12 +278,22 @@ pub enum ZplInstructionType {
     DataMatrix,
     /// PDF417 barcode.
     Pdf417,
-    /// Generic 1-D barcode (EAN-13, UPC-A, ITF, Code 93, EAN-8, UPC-E, Codabar, MSI, Postnet, GS1 DataBar).
+    /// Generic 1-D barcode.
     Barcode1D(crate::engine::common::Barcode1DKind),
-    /// MicroPDF417 2D barcode.
+    /// MicroPDF417 2D barcode (`^BF`).
     MicroPdf417,
-    /// Aztec Code 2D barcode.
+    /// Aztec Code 2D barcode (`^B0`/`^BO`).
     AztecCode,
+    /// GS1 DataBar / RSS barcode (`^BR`).
+    GS1DataBar,
+    /// CODABLOCK barcode (`^BB`).
+    Codablock,
+    /// Code 49 stacked barcode (`^B4`).
+    Code49,
+    /// UPS MaxiCode barcode (`^BD`).
+    MaxiCode,
+    /// TLC39 composite barcode (`^BT`).
+    Tlc39,
     /// Diagonal line.
     GraphicDiagonal,
     /// Custom color image data.

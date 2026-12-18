@@ -88,8 +88,8 @@ fn get_all_comparison_cases() -> Vec<ComparisonCase> {
         },
         ComparisonCase {
             name: "10_codabar",
-            title: "Codabar (BB)",
-            zpl: "^XA^FO50,50^BY2,2,100^BBN,100,Y,N,Y^FDA123456B^FS^XZ",
+            title: "Codabar (BK)",
+            zpl: "^XA^FO50,50^BY2,2,100^BKN,N,100,Y,N,A,B^FD123456^FS^XZ",
             w: 4.0,
             h: 3.0,
         },

@@ -103,6 +103,8 @@ pub enum ZplInstruction {
         orientation: char,
         height: u32,
         module_width: u32,
+        /// `^BY` wide:narrow ratio. ZPL defaults to 3.0.
+        ratio: f32,
         interpretation_line: char,
         interpretation_line_above: char,
         check_digit: char,
@@ -124,7 +126,9 @@ pub enum ZplInstruction {
         reverse_print: bool,
         condition: Option<(String, String)>,
     },
-    /// Draws a generic 1-D barcode (EAN-13, UPC-A, ITF, Code 93).
+    /// Draws a generic 1-D barcode (EAN-13, EAN-8, UPC-A, UPC-E, ITF, Code 93,
+    /// Codabar, MSI, POSTNET, Extension 2/5, Code 11, PLANET, Industrial/Standard 2of5,
+    /// LOGMARS, Plessey).
     Barcode1D {
         kind: Barcode1DKind,
         x: u32,
@@ -136,8 +140,14 @@ pub enum ZplInstruction {
         ratio: f32,
         /// Check-digit mode as spelled by the symbology's own command.
         check_digit: char,
+        /// Print check digit in interpretation line (`^BM` `e`, `^B9`/`^BU` `e`).
+        print_check_digit: char,
         interpretation_line: char,
         interpretation_line_above: char,
+        /// Start character (`^BK` `k`, defaults to `'A'`).
+        start_char: char,
+        /// Stop character (`^BK` `l`, defaults to `'A'`).
+        stop_char: char,
         data: String,
         reverse_print: bool,
         condition: Option<(String, String)>,
@@ -159,6 +169,78 @@ pub enum ZplInstruction {
         y: u32,
         orientation: char,
         magnification: u32,
+        extended_channel: bool,
+        ecc_percent: u32,
+        menu_symbol: bool,
+        symbols_count: u32,
+        id_field: Option<String>,
+        data: String,
+        reverse_print: bool,
+        condition: Option<(String, String)>,
+    },
+    /// Draws a GS1 DataBar / RSS barcode (`^BR`).
+    GS1DataBar {
+        x: u32,
+        y: u32,
+        orientation: char,
+        symbology_type: u32,
+        magnification: u32,
+        separator_height: u32,
+        height: u32,
+        segment_width: u32,
+        data: String,
+        reverse_print: bool,
+        condition: Option<(String, String)>,
+    },
+    /// Draws a CODABLOCK barcode (`^BB`).
+    Codablock {
+        x: u32,
+        y: u32,
+        orientation: char,
+        row_height: u32,
+        module_width: u32,
+        security: char,
+        columns: Option<u32>,
+        rows: Option<u32>,
+        mode: char,
+        data: String,
+        reverse_print: bool,
+        condition: Option<(String, String)>,
+    },
+    /// Draws a Code 49 stacked barcode (`^B4`).
+    Code49 {
+        x: u32,
+        y: u32,
+        orientation: char,
+        row_height: u32,
+        module_width: u32,
+        interpretation_line: char,
+        mode: char,
+        data: String,
+        reverse_print: bool,
+        condition: Option<(String, String)>,
+    },
+    /// Draws a UPS MaxiCode hexagonal barcode (`^BD`).
+    MaxiCode {
+        x: u32,
+        y: u32,
+        mode: u32,
+        symbol_number: u32,
+        total_symbols: u32,
+        data: String,
+        reverse_print: bool,
+        condition: Option<(String, String)>,
+    },
+    /// Draws a TLC39 composite barcode (`^BT`).
+    Tlc39 {
+        x: u32,
+        y: u32,
+        orientation: char,
+        c39_width: u32,
+        c39_ratio: f32,
+        c39_height: u32,
+        mpdf_width: u32,
+        mpdf_row_height: u32,
         data: String,
         reverse_print: bool,
         condition: Option<(String, String)>,
@@ -177,28 +259,40 @@ pub enum ZplInstruction {
         reverse_print: bool,
         condition: Option<(String, String)>,
     },
-    /// Draws a Data Matrix (ECC 200) barcode.
+    /// Draws a Data Matrix (ECC 200) barcode (`^BX`).
     DataMatrix {
         x: u32,
         y: u32,
         orientation: char,
         /// Module size in dots (`^BX` dimensional height).
         module_size: u32,
+        quality: u32,
+        columns: Option<u32>,
+        rows: Option<u32>,
+        format_id: Option<u32>,
+        escape_char: Option<char>,
+        aspect_ratio: Option<u32>,
         data: String,
         reverse_print: bool,
         condition: Option<(String, String)>,
     },
-    /// Draws a PDF417 barcode.
+    /// Draws a PDF417 barcode (`^B7`).
     Pdf417 {
         x: u32,
         y: u32,
         orientation: char,
-        /// Row height in dots.
+        /// Row height in dots (ZPL default, never raw `^BY` height).
         row_height: u32,
         /// Module width in dots (from `^BY`).
         module_width: u32,
         /// Error correction security level (0-8).
         security_level: u32,
+        /// Number of data columns (1-30), if specified.
+        columns: Option<u32>,
+        /// Number of rows (3-90), if specified.
+        rows: Option<u32>,
+        /// Whether to emit truncated PDF417.
+        truncate: bool,
         data: String,
         reverse_print: bool,
         condition: Option<(String, String)>,
@@ -219,6 +313,125 @@ pub enum ZplInstruction {
         reverse_print: bool,
         condition: Option<(String, String)>,
     },
+}
+
+/// Typed configuration for `^BC` Code 128 rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Code128Config {
+    pub orientation: char,
+    pub height: u32,
+    pub module_width: u32,
+    pub ratio: f32,
+    pub interpretation_line: char,
+    pub interpretation_line_above: char,
+    pub check_digit: char,
+    pub mode: char,
+}
+
+/// Typed configuration for generic 1-D barcode rendering (`^B1`/`^B2`/`^B5`/`^B8`/`^B9`/
+/// `^BA`/`^BE`/`^BI`/`^BJ`/`^BK`/`^BL`/`^BM`/`^BP`/`^BS`/`^BU`/`^BZ`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Barcode1DConfig {
+    pub kind: Barcode1DKind,
+    pub orientation: char,
+    pub height: u32,
+    pub module_width: u32,
+    pub ratio: f32,
+    pub check_digit: char,
+    pub print_check_digit: char,
+    pub interpretation_line: char,
+    pub interpretation_line_above: char,
+    pub start_char: char,
+    pub stop_char: char,
+}
+
+/// Typed configuration for `^B7` PDF417 rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pdf417Config {
+    pub orientation: char,
+    pub row_height: u32,
+    pub module_width: u32,
+    pub security_level: u32,
+    pub columns: Option<u32>,
+    pub rows: Option<u32>,
+    pub truncate: bool,
+}
+
+/// Typed configuration for `^BX` Data Matrix rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataMatrixConfig {
+    pub orientation: char,
+    pub module_size: u32,
+    pub quality: u32,
+    pub columns: Option<u32>,
+    pub rows: Option<u32>,
+    pub format_id: Option<u32>,
+    pub escape_char: Option<char>,
+    pub aspect_ratio: Option<u32>,
+}
+
+/// Typed configuration for `^B0` / `^BO` Aztec Code rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AztecConfig<'a> {
+    pub orientation: char,
+    pub magnification: u32,
+    pub extended_channel: bool,
+    pub ecc_percent: u32,
+    pub menu_symbol: bool,
+    pub symbols_count: u32,
+    pub id_field: Option<&'a str>,
+}
+
+/// Typed configuration for `^BR` GS1 DataBar / RSS rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gs1DataBarConfig {
+    pub orientation: char,
+    pub symbology_type: u32,
+    pub magnification: u32,
+    pub separator_height: u32,
+    pub height: u32,
+    pub segment_width: u32,
+}
+
+/// Typed configuration for `^BB` CODABLOCK rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodablockConfig {
+    pub orientation: char,
+    pub row_height: u32,
+    pub module_width: u32,
+    pub security: char,
+    pub columns: Option<u32>,
+    pub rows: Option<u32>,
+    pub mode: char,
+}
+
+/// Typed configuration for `^B4` Code 49 rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Code49Config {
+    pub orientation: char,
+    pub row_height: u32,
+    pub module_width: u32,
+    pub interpretation_line: char,
+    pub mode: char,
+}
+
+/// Typed configuration for `^BD` UPS MaxiCode rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxiCodeConfig {
+    pub mode: u32,
+    pub symbol_number: u32,
+    pub total_symbols: u32,
+}
+
+/// Typed configuration for `^BT` TLC39 composite rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tlc39Config {
+    pub orientation: char,
+    pub c39_width: u32,
+    pub c39_ratio: f32,
+    pub c39_height: u32,
+    pub mpdf_width: u32,
+    pub mpdf_row_height: u32,
 }
 
 /// `^FB` field-block formatting parameters.

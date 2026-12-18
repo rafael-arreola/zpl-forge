@@ -299,7 +299,10 @@ pub enum Command {
     },
 
     /// Generic 1-D barcode commands sharing the `o,h,f,g,e` parameter shape:
-    /// `^BE` (EAN-13), `^BU` (UPC-A), `^B2` (Interleaved 2 of 5), `^BA` (Code 93).
+    /// `^BE` (EAN-13), `^BU` (UPC-A), `^B2` (Interleaved 2 of 5), `^BA` (Code 93),
+    /// `^B8` (EAN-8), `^B9` (UPC-E), `^BZ` (POSTNET), `^BS` (Extension 2/5),
+    /// `^B1` (Code 11), `^B5` (PLANET), `^BI` (Industrial 2 of 5),
+    /// `^BJ` (Standard 2 of 5), `^BL` (LOGMARS), `^BP` (Plessey).
     Barcode1D {
         /// Which symbology this command selects.
         kind: Barcode1DKind,
@@ -313,6 +316,94 @@ pub enum Command {
         interpretation_line_above: Option<char>,
         /// Check digit (Y/N), where applicable
         check_digit: Option<char>,
+    },
+
+    /// `^BK` - ANSI Codabar Barcode (`^BKo,e,h,f,g,k,l`).
+    Codabar {
+        /// Orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Check digit (`e`, currently N)
+        check_digit: Option<char>,
+        /// Bar height in dots (`h`)
+        height: Option<u32>,
+        /// Print interpretation line (`f`, Y/N)
+        interpretation_line: Option<char>,
+        /// Print interpretation line above (`g`, Y/N)
+        interpretation_line_above: Option<char>,
+        /// Start character (`k`, A/B/C/D)
+        start_char: Option<char>,
+        /// Stop character (`l`, A/B/C/D)
+        stop_char: Option<char>,
+    },
+
+    /// `^BM` - MSI Barcode (`^BMo,b,h,f,g,e`).
+    Msi {
+        /// Orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Check digit selection (`b`, A/B/C/D)
+        check_digit: Option<char>,
+        /// Bar height in dots (`h`)
+        height: Option<u32>,
+        /// Print interpretation line (`f`, Y/N)
+        interpretation_line: Option<char>,
+        /// Print interpretation line above (`g`, Y/N)
+        interpretation_line_above: Option<char>,
+        /// Insert check digit in interpretation line (`e`, Y/N)
+        print_check_digit: Option<char>,
+    },
+
+    /// `^BB` - CODABLOCK Barcode (`^BBo,h,s,c,r,m`).
+    Codablock {
+        /// Orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Bar height per row in dots (`h`)
+        height: Option<u32>,
+        /// Security level (`s`, Y/N)
+        security: Option<char>,
+        /// Number of characters per row (`c`, 2-62)
+        columns: Option<u32>,
+        /// Number of rows (`r`)
+        rows: Option<u32>,
+        /// Mode (`m`: A, E, F)
+        mode: Option<char>,
+    },
+
+    /// `^B4` - Code 49 Barcode (`^B4o,h,f,m`).
+    Code49 {
+        /// Orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Bar height per row in dots (`h`)
+        height: Option<u32>,
+        /// Interpretation line position (`f`: N, A, B)
+        interpretation_line: Option<char>,
+        /// Starting mode (`m`: 0-5 or A)
+        mode: Option<char>,
+    },
+
+    /// `^BD` - UPS MaxiCode Barcode (`^BDm,n,t`).
+    MaxiCode {
+        /// Mode (`m`: 2-6)
+        mode: Option<u32>,
+        /// Symbol number (`n`: 1-8)
+        symbol_number: Option<u32>,
+        /// Total number of symbols (`t`: 1-8)
+        total_symbols: Option<u32>,
+    },
+
+    /// `^BT` - TLC39 Barcode (`^BTo,w1,r1,h1,w2,h2`).
+    Tlc39 {
+        /// Orientation (N, R, I, B)
+        orientation: Option<char>,
+        /// Narrow bar width of the linear Code 39 component (`w1`)
+        c39_width: Option<u32>,
+        /// Wide-to-narrow bar ratio of the Code 39 component (`r1`)
+        c39_ratio: Option<f32>,
+        /// Bar height of the Code 39 component (`h1`)
+        c39_height: Option<u32>,
+        /// Narrow bar width of the MicroPDF417 component (`w2`)
+        mpdf_width: Option<u32>,
+        /// Row height of the MicroPDF417 component (`h2`)
+        mpdf_row_height: Option<u32>,
     },
 
     /// ^GD - Graphic Diagonal Line

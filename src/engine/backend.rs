@@ -1,4 +1,7 @@
-use crate::engine::common::Barcode1DKind;
+use crate::engine::common::{
+    AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code49Config, Code128Config,
+    DataMatrixConfig, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Tlc39Config,
+};
 use crate::{FontManager, ZplResult};
 
 /// Defines the interface for rendering ZPL instructions.
@@ -235,6 +238,168 @@ pub trait ZplForgeBackend {
         _y: u32,
         _orientation: char,
         _magnification: u32,
+        _data: &str,
+        _reverse_print: bool,
+    ) -> ZplResult<()> {
+        Ok(())
+    }
+
+    /// Draws a Code 128 barcode with full ZPL II configuration (`^BC` + `^BY` ratio).
+    fn draw_code128_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Code128Config,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        self.draw_code128(
+            x,
+            y,
+            cfg.orientation,
+            cfg.height,
+            cfg.module_width,
+            cfg.interpretation_line,
+            cfg.interpretation_line_above,
+            cfg.check_digit,
+            cfg.mode,
+            data,
+            reverse_print,
+        )
+    }
+
+    /// Draws a generic 1-D barcode with full ZPL II configuration (including `^BK`
+    /// start/stop chars and `^BM`/`^B9`/`^BU` check-digit print flags).
+    fn draw_barcode_1d_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Barcode1DConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        self.draw_barcode_1d(
+            cfg.kind,
+            x,
+            y,
+            cfg.orientation,
+            cfg.height,
+            cfg.module_width,
+            cfg.ratio,
+            cfg.check_digit,
+            cfg.interpretation_line,
+            cfg.interpretation_line_above,
+            data,
+            reverse_print,
+        )
+    }
+
+    /// Draws a Data Matrix barcode with full ZPL II configuration (`^BX`).
+    fn draw_datamatrix_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: DataMatrixConfig,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        self.draw_datamatrix(x, y, cfg.orientation, cfg.module_size, data, reverse_print)
+    }
+
+    /// Draws a PDF417 barcode with full ZPL II configuration (`^B7`).
+    fn draw_pdf417_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: Pdf417Config,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        self.draw_pdf417(
+            x,
+            y,
+            cfg.orientation,
+            cfg.row_height,
+            cfg.module_width,
+            cfg.security_level,
+            data,
+            reverse_print,
+        )
+    }
+
+    /// Draws an Aztec Code barcode with full ZPL II configuration (`^B0` / `^BO`).
+    fn draw_aztec_with_config(
+        &mut self,
+        x: u32,
+        y: u32,
+        cfg: AztecConfig<'_>,
+        data: &str,
+        reverse_print: bool,
+    ) -> ZplResult<()> {
+        self.draw_aztec_code(
+            x,
+            y,
+            cfg.orientation,
+            cfg.magnification,
+            data,
+            reverse_print,
+        )
+    }
+
+    /// Draws a GS1 DataBar / RSS barcode (`^BR`).
+    fn draw_gs1_databar(
+        &mut self,
+        _x: u32,
+        _y: u32,
+        _cfg: Gs1DataBarConfig,
+        _data: &str,
+        _reverse_print: bool,
+    ) -> ZplResult<()> {
+        Ok(())
+    }
+
+    /// Draws a CODABLOCK barcode (`^BB`).
+    fn draw_codablock(
+        &mut self,
+        _x: u32,
+        _y: u32,
+        _cfg: CodablockConfig,
+        _data: &str,
+        _reverse_print: bool,
+    ) -> ZplResult<()> {
+        Ok(())
+    }
+
+    /// Draws a Code 49 stacked barcode (`^B4`).
+    fn draw_code49(
+        &mut self,
+        _x: u32,
+        _y: u32,
+        _cfg: Code49Config,
+        _data: &str,
+        _reverse_print: bool,
+    ) -> ZplResult<()> {
+        Ok(())
+    }
+
+    /// Draws a UPS MaxiCode hexagonal barcode (`^BD`).
+    fn draw_maxicode(
+        &mut self,
+        _x: u32,
+        _y: u32,
+        _cfg: MaxiCodeConfig,
+        _data: &str,
+        _reverse_print: bool,
+    ) -> ZplResult<()> {
+        Ok(())
+    }
+
+    /// Draws a TLC39 composite barcode (`^BT`).
+    fn draw_tlc39(
+        &mut self,
+        _x: u32,
+        _y: u32,
+        _cfg: Tlc39Config,
         _data: &str,
         _reverse_print: bool,
     ) -> ZplResult<()> {

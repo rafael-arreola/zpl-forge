@@ -435,6 +435,11 @@ impl ZplEngine {
                 common::ZplInstruction::GraphicDiagonal { condition, .. } => condition,
                 common::ZplInstruction::MicroPdf417 { condition, .. } => condition,
                 common::ZplInstruction::AztecCode { condition, .. } => condition,
+                common::ZplInstruction::GS1DataBar { condition, .. } => condition,
+                common::ZplInstruction::Codablock { condition, .. } => condition,
+                common::ZplInstruction::Code49 { condition, .. } => condition,
+                common::ZplInstruction::MaxiCode { condition, .. } => condition,
+                common::ZplInstruction::Tlc39 { condition, .. } => condition,
             };
 
             if let Some((var, expected)) = condition
@@ -704,6 +709,7 @@ impl ZplEngine {
                     orientation,
                     height,
                     module_width,
+                    ratio,
                     interpretation_line,
                     interpretation_line_above,
                     check_digit,
@@ -716,16 +722,19 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_code128(
+                    backend.draw_code128_with_config(
                         bx,
                         by,
-                        *orientation,
-                        *height,
-                        *module_width,
-                        *interpretation_line,
-                        *interpretation_line_above,
-                        *check_digit,
-                        *mode,
+                        common::Code128Config {
+                            orientation: *orientation,
+                            height: *height,
+                            module_width: *module_width,
+                            ratio: *ratio,
+                            interpretation_line: *interpretation_line,
+                            interpretation_line_above: *interpretation_line_above,
+                            check_digit: *check_digit,
+                            mode: *mode,
+                        },
                         &replace_vars(data, variables),
                         *reverse_print,
                     )?;
@@ -764,8 +773,11 @@ impl ZplEngine {
                     module_width,
                     ratio,
                     check_digit,
+                    print_check_digit,
                     interpretation_line,
                     interpretation_line_above,
+                    start_char,
+                    stop_char,
                     data,
                     reverse_print,
                 } => {
@@ -774,17 +786,22 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_barcode_1d(
-                        *kind,
+                    backend.draw_barcode_1d_with_config(
                         bx,
                         by,
-                        *orientation,
-                        *height,
-                        *module_width,
-                        *ratio,
-                        *check_digit,
-                        *interpretation_line,
-                        *interpretation_line_above,
+                        common::Barcode1DConfig {
+                            kind: *kind,
+                            orientation: *orientation,
+                            height: *height,
+                            module_width: *module_width,
+                            ratio: *ratio,
+                            check_digit: *check_digit,
+                            print_check_digit: *print_check_digit,
+                            interpretation_line: *interpretation_line,
+                            interpretation_line_above: *interpretation_line_above,
+                            start_char: *start_char,
+                            stop_char: *stop_char,
+                        },
                         &replace_vars(data, variables),
                         *reverse_print,
                     )?;
@@ -824,14 +841,28 @@ impl ZplEngine {
                     y,
                     orientation,
                     module_size,
+                    quality,
+                    columns,
+                    rows,
+                    format_id,
+                    escape_char,
+                    aspect_ratio,
                     data,
                     reverse_print,
                 } => {
-                    backend.draw_datamatrix(
+                    backend.draw_datamatrix_with_config(
                         *x,
                         *y,
-                        *orientation,
-                        *module_size,
+                        common::DataMatrixConfig {
+                            orientation: *orientation,
+                            module_size: *module_size,
+                            quality: *quality,
+                            columns: *columns,
+                            rows: *rows,
+                            format_id: *format_id,
+                            escape_char: *escape_char,
+                            aspect_ratio: *aspect_ratio,
+                        },
                         &replace_vars(data, variables),
                         *reverse_print,
                     )?;
@@ -844,6 +875,9 @@ impl ZplEngine {
                     row_height,
                     module_width,
                     security_level,
+                    columns,
+                    rows,
+                    truncate,
                     data,
                     reverse_print,
                 } => {
@@ -852,13 +886,18 @@ impl ZplEngine {
                     } else {
                         (*x, *y)
                     };
-                    backend.draw_pdf417(
+                    backend.draw_pdf417_with_config(
                         bx,
                         by,
-                        *orientation,
-                        *row_height,
-                        *module_width,
-                        *security_level,
+                        common::Pdf417Config {
+                            orientation: *orientation,
+                            row_height: *row_height,
+                            module_width: *module_width,
+                            security_level: *security_level,
+                            columns: *columns,
+                            rows: *rows,
+                            truncate: *truncate,
+                        },
                         &replace_vars(data, variables),
                         *reverse_print,
                     )?;
@@ -948,14 +987,180 @@ impl ZplEngine {
                     y,
                     orientation,
                     magnification,
+                    extended_channel,
+                    ecc_percent,
+                    menu_symbol,
+                    symbols_count,
+                    id_field,
                     data,
                     reverse_print,
                 } => {
-                    backend.draw_aztec_code(
+                    backend.draw_aztec_with_config(
                         *x,
                         *y,
-                        *orientation,
-                        *magnification,
+                        common::AztecConfig {
+                            orientation: *orientation,
+                            magnification: *magnification,
+                            extended_channel: *extended_channel,
+                            ecc_percent: *ecc_percent,
+                            menu_symbol: *menu_symbol,
+                            symbols_count: *symbols_count,
+                            id_field: id_field.as_deref(),
+                        },
+                        &replace_vars(data, variables),
+                        *reverse_print,
+                    )?;
+                }
+                common::ZplInstruction::GS1DataBar {
+                    condition: _,
+                    x,
+                    y,
+                    orientation,
+                    symbology_type,
+                    magnification,
+                    separator_height,
+                    height,
+                    segment_width,
+                    data,
+                    reverse_print,
+                } => {
+                    let (bx, by) = if is_typeset {
+                        typeset_box_origin(*x, *y, *orientation, *height)
+                    } else {
+                        (*x, *y)
+                    };
+                    backend.draw_gs1_databar(
+                        bx,
+                        by,
+                        common::Gs1DataBarConfig {
+                            orientation: *orientation,
+                            symbology_type: *symbology_type,
+                            magnification: *magnification,
+                            separator_height: *separator_height,
+                            height: *height,
+                            segment_width: *segment_width,
+                        },
+                        &replace_vars(data, variables),
+                        *reverse_print,
+                    )?;
+                }
+                common::ZplInstruction::Codablock {
+                    condition: _,
+                    x,
+                    y,
+                    orientation,
+                    row_height,
+                    module_width,
+                    security,
+                    columns,
+                    rows,
+                    mode,
+                    data,
+                    reverse_print,
+                } => {
+                    let (bx, by) = if is_typeset {
+                        typeset_box_origin(*x, *y, *orientation, *row_height)
+                    } else {
+                        (*x, *y)
+                    };
+                    backend.draw_codablock(
+                        bx,
+                        by,
+                        common::CodablockConfig {
+                            orientation: *orientation,
+                            row_height: *row_height,
+                            module_width: *module_width,
+                            security: *security,
+                            columns: *columns,
+                            rows: *rows,
+                            mode: *mode,
+                        },
+                        &replace_vars(data, variables),
+                        *reverse_print,
+                    )?;
+                }
+                common::ZplInstruction::Code49 {
+                    condition: _,
+                    x,
+                    y,
+                    orientation,
+                    row_height,
+                    module_width,
+                    interpretation_line,
+                    mode,
+                    data,
+                    reverse_print,
+                } => {
+                    let (bx, by) = if is_typeset {
+                        typeset_box_origin(*x, *y, *orientation, *row_height)
+                    } else {
+                        (*x, *y)
+                    };
+                    backend.draw_code49(
+                        bx,
+                        by,
+                        common::Code49Config {
+                            orientation: *orientation,
+                            row_height: *row_height,
+                            module_width: *module_width,
+                            interpretation_line: *interpretation_line,
+                            mode: *mode,
+                        },
+                        &replace_vars(data, variables),
+                        *reverse_print,
+                    )?;
+                }
+                common::ZplInstruction::MaxiCode {
+                    condition: _,
+                    x,
+                    y,
+                    mode,
+                    symbol_number,
+                    total_symbols,
+                    data,
+                    reverse_print,
+                } => {
+                    backend.draw_maxicode(
+                        *x,
+                        *y,
+                        common::MaxiCodeConfig {
+                            mode: *mode,
+                            symbol_number: *symbol_number,
+                            total_symbols: *total_symbols,
+                        },
+                        &replace_vars(data, variables),
+                        *reverse_print,
+                    )?;
+                }
+                common::ZplInstruction::Tlc39 {
+                    condition: _,
+                    x,
+                    y,
+                    orientation,
+                    c39_width,
+                    c39_ratio,
+                    c39_height,
+                    mpdf_width,
+                    mpdf_row_height,
+                    data,
+                    reverse_print,
+                } => {
+                    let (bx, by) = if is_typeset {
+                        typeset_box_origin(*x, *y, *orientation, *c39_height)
+                    } else {
+                        (*x, *y)
+                    };
+                    backend.draw_tlc39(
+                        bx,
+                        by,
+                        common::Tlc39Config {
+                            orientation: *orientation,
+                            c39_width: *c39_width,
+                            c39_ratio: *c39_ratio,
+                            c39_height: *c39_height,
+                            mpdf_width: *mpdf_width,
+                            mpdf_row_height: *mpdf_row_height,
+                        },
                         &replace_vars(data, variables),
                         *reverse_print,
                     )?;

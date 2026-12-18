@@ -626,6 +626,13 @@ impl<'a> ZplInstructionBuilder<'a> {
                 } => {
                     self.state.attributes.orientation = *orientation;
                     self.state.attributes.check_digit = *check_digit;
+                    if matches!(
+                        kind,
+                        common::Barcode1DKind::UpcA | common::Barcode1DKind::UpcE
+                    ) {
+                        self.state.barcode_extra.print_check_digit =
+                            Some(check_digit.unwrap_or('Y'));
+                    }
                     self.state.metrics.height =
                         height.unwrap_or(if self.state.barcode_metrics.height > 0 {
                             self.state.barcode_metrics.height
@@ -635,6 +642,116 @@ impl<'a> ZplInstructionBuilder<'a> {
                     self.state.attributes.interpretation_line = *interpretation_line;
                     self.state.attributes.interpretation_above = *interpretation_line_above;
                     self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(*kind));
+                }
+
+                cmd::Command::Codabar {
+                    orientation,
+                    check_digit,
+                    height,
+                    interpretation_line,
+                    interpretation_line_above,
+                    start_char,
+                    stop_char,
+                } => {
+                    self.state.attributes.orientation = *orientation;
+                    self.state.attributes.check_digit = Some(check_digit.unwrap_or('N'));
+                    self.state.metrics.height =
+                        height.unwrap_or(if self.state.barcode_metrics.height > 0 {
+                            self.state.barcode_metrics.height
+                        } else {
+                            10
+                        });
+                    self.state.attributes.interpretation_line = *interpretation_line;
+                    self.state.attributes.interpretation_above = *interpretation_line_above;
+                    self.state.barcode_extra.start_char = Some(start_char.unwrap_or('A'));
+                    self.state.barcode_extra.stop_char = Some(stop_char.unwrap_or('A'));
+                    self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(
+                        common::Barcode1DKind::Codabar,
+                    ));
+                }
+
+                cmd::Command::Msi {
+                    orientation,
+                    check_digit,
+                    height,
+                    interpretation_line,
+                    interpretation_line_above,
+                    print_check_digit,
+                } => {
+                    self.state.attributes.orientation = *orientation;
+                    self.state.attributes.check_digit = Some(check_digit.unwrap_or('B'));
+                    self.state.barcode_extra.print_check_digit =
+                        Some(print_check_digit.unwrap_or('N'));
+                    self.state.metrics.height =
+                        height.unwrap_or(if self.state.barcode_metrics.height > 0 {
+                            self.state.barcode_metrics.height
+                        } else {
+                            10
+                        });
+                    self.state.attributes.interpretation_line = *interpretation_line;
+                    self.state.attributes.interpretation_above = *interpretation_line_above;
+                    self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(
+                        common::Barcode1DKind::Msi,
+                    ));
+                }
+
+                cmd::Command::Codablock {
+                    orientation,
+                    height,
+                    security,
+                    columns,
+                    rows,
+                    mode,
+                } => {
+                    self.state.attributes.orientation = *orientation;
+                    self.state.metrics.height = height.unwrap_or(8);
+                    self.state.barcode_extra.cb_security = security.unwrap_or('Y');
+                    self.state.barcode_extra.cb_columns = *columns;
+                    self.state.barcode_extra.cb_rows = *rows;
+                    self.state.barcode_extra.cb_mode = mode.unwrap_or('F');
+                    self.state.instruction_type = Some(state::ZplInstructionType::Codablock);
+                }
+
+                cmd::Command::Code49 {
+                    orientation,
+                    height,
+                    interpretation_line,
+                    mode,
+                } => {
+                    self.state.attributes.orientation = *orientation;
+                    self.state.metrics.height = height.unwrap_or(8);
+                    self.state.attributes.interpretation_line =
+                        Some(interpretation_line.unwrap_or('N'));
+                    self.state.attributes.mode = Some(mode.unwrap_or('A'));
+                    self.state.instruction_type = Some(state::ZplInstructionType::Code49);
+                }
+
+                cmd::Command::MaxiCode {
+                    mode,
+                    symbol_number,
+                    total_symbols,
+                } => {
+                    self.state.barcode_extra.maxi_mode = mode.unwrap_or(2);
+                    self.state.barcode_extra.maxi_symbol_number = symbol_number.unwrap_or(1);
+                    self.state.barcode_extra.maxi_total_symbols = total_symbols.unwrap_or(1);
+                    self.state.instruction_type = Some(state::ZplInstructionType::MaxiCode);
+                }
+
+                cmd::Command::Tlc39 {
+                    orientation,
+                    c39_width,
+                    c39_ratio,
+                    c39_height,
+                    mpdf_width,
+                    mpdf_row_height,
+                } => {
+                    self.state.attributes.orientation = *orientation;
+                    self.state.barcode_extra.tlc_c39_width = c39_width.unwrap_or(2);
+                    self.state.barcode_extra.tlc_c39_ratio = c39_ratio.unwrap_or(2.0);
+                    self.state.barcode_extra.tlc_c39_height = c39_height.unwrap_or(40);
+                    self.state.barcode_extra.tlc_mpdf_width = mpdf_width.unwrap_or(2);
+                    self.state.barcode_extra.tlc_mpdf_row_height = mpdf_row_height.unwrap_or(4);
+                    self.state.instruction_type = Some(state::ZplInstructionType::Tlc39);
                 }
 
                 cmd::Command::GraphicDiagonal {
@@ -655,15 +772,22 @@ impl<'a> ZplInstructionBuilder<'a> {
                 cmd::Command::DataMatrix {
                     orientation,
                     height,
-                    quality: _,
-                    columns: _,
-                    rows: _,
-                    format_id: _,
-                    escape_char: _,
-                    aspect_ratio: _,
+                    quality,
+                    columns,
+                    rows,
+                    format_id,
+                    escape_char,
+                    aspect_ratio,
                 } => {
                     self.state.attributes.orientation = *orientation;
+                    // ZPL II `^BX` does not inherit `^BY` module width.
                     self.state.metrics.thickness = height.unwrap_or(2);
+                    self.state.barcode_extra.dm_quality = quality.unwrap_or(200);
+                    self.state.barcode_extra.dm_columns = *columns;
+                    self.state.barcode_extra.dm_rows = *rows;
+                    self.state.barcode_extra.dm_format_id = *format_id;
+                    self.state.barcode_extra.dm_escape_char = *escape_char;
+                    self.state.barcode_extra.dm_aspect_ratio = *aspect_ratio;
                     self.state.instruction_type = Some(state::ZplInstructionType::DataMatrix);
                 }
 
@@ -671,18 +795,18 @@ impl<'a> ZplInstructionBuilder<'a> {
                     orientation,
                     height,
                     security_level,
-                    columns: _,
-                    rows: _,
-                    truncate: _,
+                    columns,
+                    rows,
+                    truncate,
                 } => {
                     self.state.attributes.orientation = *orientation;
-                    self.state.metrics.height =
-                        height.unwrap_or(if self.state.barcode_metrics.height > 0 {
-                            self.state.barcode_metrics.height
-                        } else {
-                            8
-                        });
+                    // Do NOT inherit raw `^BY` bar height as PDF417 row height.
+                    self.state.metrics.height = height.unwrap_or(10);
                     self.state.params.model = security_level.unwrap_or(0);
+                    self.state.barcode_extra.pdf_columns = *columns;
+                    self.state.barcode_extra.pdf_rows = *rows;
+                    self.state.barcode_extra.pdf_truncate =
+                        truncate.map(bool::from).unwrap_or(false);
                     self.state.instruction_type = Some(state::ZplInstructionType::Pdf417);
                 }
 
@@ -695,6 +819,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                 } => {
                     self.state.attributes.orientation = *orientation;
                     self.state.params.model = model.unwrap_or(2);
+                    // ZPL II `^BQ` does not inherit `^BY` module width.
                     self.state.metrics.thickness = magnification.unwrap_or(2);
                     self.state.attributes.error_correction = *error_correction;
                     self.state.params.mask = mask.unwrap_or(7);
@@ -715,30 +840,39 @@ impl<'a> ZplInstructionBuilder<'a> {
                 cmd::Command::AztecCode {
                     orientation,
                     magnification,
-                    extended_channel: _,
-                    ecc_percent: _,
-                    menu_symbol: _,
-                    symbols_count: _,
-                    id_field: _,
+                    extended_channel,
+                    ecc_percent,
+                    menu_symbol,
+                    symbols_count,
+                    id_field,
                 } => {
                     self.state.attributes.orientation = *orientation;
                     self.state.metrics.thickness = magnification.unwrap_or(2);
+                    self.state.barcode_extra.aztec_extended_channel =
+                        extended_channel.unwrap_or(false);
+                    self.state.barcode_extra.aztec_ecc_percent = ecc_percent.unwrap_or(0);
+                    self.state.barcode_extra.aztec_menu_symbol = menu_symbol.unwrap_or(false);
+                    self.state.barcode_extra.aztec_symbols_count = symbols_count.unwrap_or(1);
+                    self.state.barcode_extra.aztec_id_field = id_field.clone();
                     self.state.instruction_type = Some(state::ZplInstructionType::AztecCode);
                 }
 
                 cmd::Command::GS1DataBar {
                     orientation,
-                    symbology_type: _,
-                    magnification: _,
-                    separator_height: _,
+                    symbology_type,
+                    magnification,
+                    separator_height,
                     height,
-                    segment_width: _,
+                    segment_width,
                 } => {
                     self.state.attributes.orientation = *orientation;
+                    self.state.barcode_extra.databar_type = symbology_type.unwrap_or(1);
+                    self.state.barcode_extra.databar_magnification = magnification.unwrap_or(1);
+                    self.state.barcode_extra.databar_separator_height =
+                        separator_height.unwrap_or(1);
                     self.state.metrics.height = height.unwrap_or(25);
-                    self.state.instruction_type = Some(state::ZplInstructionType::Barcode1D(
-                        common::Barcode1DKind::GS1DataBar,
-                    ));
+                    self.state.barcode_extra.databar_segment_width = segment_width.unwrap_or(22);
+                    self.state.instruction_type = Some(state::ZplInstructionType::GS1DataBar);
                 }
 
                 cmd::Command::CustomImage {
@@ -862,6 +996,8 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     } else {
                                         2
                                     },
+                                    ratio: self.state.params.ratio.unwrap_or(DEFAULT_BAR_RATIO)
+                                        as f32,
                                     interpretation_line: self
                                         .state
                                         .attributes
@@ -930,7 +1066,12 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     },
                                     ratio: self.state.params.ratio.unwrap_or(DEFAULT_BAR_RATIO)
                                         as f32,
-                                    check_digit: self.state.attributes.check_digit.unwrap_or('B'),
+                                    check_digit: self.state.attributes.check_digit.unwrap_or('N'),
+                                    print_check_digit: self
+                                        .state
+                                        .barcode_extra
+                                        .print_check_digit
+                                        .unwrap_or('N'),
                                     interpretation_line: self
                                         .state
                                         .attributes
@@ -941,6 +1082,8 @@ impl<'a> ZplInstructionBuilder<'a> {
                                         .attributes
                                         .interpretation_above
                                         .unwrap_or('N'),
+                                    start_char: self.state.barcode_extra.start_char.unwrap_or('A'),
+                                    stop_char: self.state.barcode_extra.stop_char.unwrap_or('A'),
                                     data,
                                     reverse_print,
                                     condition,
@@ -970,6 +1113,12 @@ impl<'a> ZplInstructionBuilder<'a> {
                                         .orientation
                                         .unwrap_or(default_orient),
                                     module_size: self.state.metrics.thickness,
+                                    quality: self.state.barcode_extra.dm_quality,
+                                    columns: self.state.barcode_extra.dm_columns,
+                                    rows: self.state.barcode_extra.dm_rows,
+                                    format_id: self.state.barcode_extra.dm_format_id,
+                                    escape_char: self.state.barcode_extra.dm_escape_char,
+                                    aspect_ratio: self.state.barcode_extra.dm_aspect_ratio,
                                     data,
                                     reverse_print,
                                     condition,
@@ -991,6 +1140,9 @@ impl<'a> ZplInstructionBuilder<'a> {
                                         2
                                     },
                                     security_level: self.state.params.model,
+                                    columns: self.state.barcode_extra.pdf_columns,
+                                    rows: self.state.barcode_extra.pdf_rows,
+                                    truncate: self.state.barcode_extra.pdf_truncate,
                                     data,
                                     reverse_print,
                                     condition,
@@ -1044,6 +1196,117 @@ impl<'a> ZplInstructionBuilder<'a> {
                                         .orientation
                                         .unwrap_or(default_orient),
                                     magnification: self.state.metrics.thickness,
+                                    extended_channel: self
+                                        .state
+                                        .barcode_extra
+                                        .aztec_extended_channel,
+                                    ecc_percent: self.state.barcode_extra.aztec_ecc_percent,
+                                    menu_symbol: self.state.barcode_extra.aztec_menu_symbol,
+                                    symbols_count: self.state.barcode_extra.aztec_symbols_count,
+                                    id_field: self.state.barcode_extra.aztec_id_field.take(),
+                                    data,
+                                    reverse_print,
+                                    condition,
+                                });
+                            }
+                            state::ZplInstructionType::GS1DataBar => {
+                                instructions.push(common::ZplInstruction::GS1DataBar {
+                                    x,
+                                    y,
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
+                                    symbology_type: self.state.barcode_extra.databar_type,
+                                    magnification: self.state.barcode_extra.databar_magnification,
+                                    separator_height: self
+                                        .state
+                                        .barcode_extra
+                                        .databar_separator_height,
+                                    height: self.state.metrics.height,
+                                    segment_width: self.state.barcode_extra.databar_segment_width,
+                                    data,
+                                    reverse_print,
+                                    condition,
+                                });
+                            }
+                            state::ZplInstructionType::Codablock => {
+                                instructions.push(common::ZplInstruction::Codablock {
+                                    x,
+                                    y,
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
+                                    row_height: self.state.metrics.height,
+                                    module_width: if self.state.barcode_metrics.thickness > 0 {
+                                        self.state.barcode_metrics.thickness
+                                    } else {
+                                        2
+                                    },
+                                    security: self.state.barcode_extra.cb_security,
+                                    columns: self.state.barcode_extra.cb_columns,
+                                    rows: self.state.barcode_extra.cb_rows,
+                                    mode: self.state.barcode_extra.cb_mode,
+                                    data,
+                                    reverse_print,
+                                    condition,
+                                });
+                            }
+                            state::ZplInstructionType::Code49 => {
+                                instructions.push(common::ZplInstruction::Code49 {
+                                    x,
+                                    y,
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
+                                    row_height: self.state.metrics.height,
+                                    module_width: if self.state.barcode_metrics.thickness > 0 {
+                                        self.state.barcode_metrics.thickness
+                                    } else {
+                                        2
+                                    },
+                                    interpretation_line: self
+                                        .state
+                                        .attributes
+                                        .interpretation_line
+                                        .unwrap_or('N'),
+                                    mode: self.state.attributes.mode.unwrap_or('A'),
+                                    data,
+                                    reverse_print,
+                                    condition,
+                                });
+                            }
+                            state::ZplInstructionType::MaxiCode => {
+                                instructions.push(common::ZplInstruction::MaxiCode {
+                                    x,
+                                    y,
+                                    mode: self.state.barcode_extra.maxi_mode,
+                                    symbol_number: self.state.barcode_extra.maxi_symbol_number,
+                                    total_symbols: self.state.barcode_extra.maxi_total_symbols,
+                                    data,
+                                    reverse_print,
+                                    condition,
+                                });
+                            }
+                            state::ZplInstructionType::Tlc39 => {
+                                instructions.push(common::ZplInstruction::Tlc39 {
+                                    x,
+                                    y,
+                                    orientation: self
+                                        .state
+                                        .attributes
+                                        .orientation
+                                        .unwrap_or(default_orient),
+                                    c39_width: self.state.barcode_extra.tlc_c39_width,
+                                    c39_ratio: self.state.barcode_extra.tlc_c39_ratio,
+                                    c39_height: self.state.barcode_extra.tlc_c39_height,
+                                    mpdf_width: self.state.barcode_extra.tlc_mpdf_width,
+                                    mpdf_row_height: self.state.barcode_extra.tlc_mpdf_row_height,
                                     data,
                                     reverse_print,
                                     condition,
