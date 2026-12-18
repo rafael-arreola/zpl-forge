@@ -5,6 +5,8 @@
 //! specific output formats like images or documents.
 
 pub mod barcodes;
+#[cfg(any(feature = "png", feature = "pdf"))]
+pub(crate) mod layout;
 #[cfg(feature = "pdf")]
 pub mod pdf_native;
 #[cfg(feature = "png")]

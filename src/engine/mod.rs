@@ -13,11 +13,13 @@
 
 mod backend;
 mod common;
+mod diagnostics;
 #[allow(clippy::module_inception)]
 mod engine;
 pub(crate) mod font;
 mod intr;
 mod state;
+mod text_block;
 
 pub use backend::ZplForgeBackend;
 pub use common::{

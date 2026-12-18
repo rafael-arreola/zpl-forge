@@ -4,222 +4,39 @@
 //! adaptive monochrome (`L8`) or color (`RGB8`) PNG images using the `image`
 //! and `imageproc` crates.
 
+mod barcode;
+mod canvas;
+mod gic_cache;
+
 use std::cmp::max;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, PxScaleFont, ScaleFont};
 use image::{
-    ExtendedColorType, GrayImage, ImageBuffer, ImageEncoder, Luma, LumaA, Rgb, RgbImage, Rgba,
-    RgbaImage,
+    ExtendedColorType, ImageBuffer, ImageEncoder, Luma, LumaA, Rgb, Rgba, RgbaImage,
     codecs::png::{CompressionType, FilterType, PngEncoder},
     imageops::{overlay, rotate90, rotate180, rotate270},
 };
-use imageproc::drawing::{draw_filled_rect_mut, draw_text_mut};
-use imageproc::rect::Rect;
+use imageproc::drawing::draw_text_mut;
 
-use super::barcodes::cache::{
-    CACHE_AZTEC, CACHE_BARCODE_1D, CACHE_CODABLOCK, CACHE_CODE39, CACHE_CODE49, CACHE_CODE128,
-    CACHE_DATAMATRIX, CACHE_GS1_DATABAR, CACHE_MAXICODE, CACHE_MICROPDF417, CACHE_PDF417,
-    CACHE_QRCODE, CACHE_TLC39, CacheKey, ParamsHash, barcode_1d_kind_tag, get_or_encode,
-};
-use super::barcodes::{
-    self, BarKind, BarcodeGeometry, BitGrid, EncodedBarcode, HexGrid, HriSpec, HriSplit, LinearBar,
-    PostalBar, PostalBarHeight, StackedRow,
-};
+use self::canvas::{Canvas, inside_rounded_rect};
+use self::gic_cache::{CachedGicImage, decode_resize_gic_cached};
 use crate::engine::{
     AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code49Config, Code128Config,
     DataMatrixConfig, FontManager, Gs1DataBarConfig, MaxiCodeConfig, Pdf417Config, Tlc39Config,
     ZplForgeBackend,
 };
-use crate::limits::BoundedLruCache;
+use crate::forge::barcodes::cache::{
+    CACHE_AZTEC, CACHE_BARCODE_1D, CACHE_CODABLOCK, CACHE_CODE39, CACHE_CODE49, CACHE_CODE128,
+    CACHE_DATAMATRIX, CACHE_GS1_DATABAR, CACHE_MAXICODE, CACHE_MICROPDF417, CACHE_PDF417,
+    CACHE_QRCODE, CACHE_TLC39, CacheKey, ParamsHash, barcode_1d_kind_tag, get_or_encode,
+};
+use crate::forge::layout::{resolve_shape_rgb, validate_draw_bounds};
+use crate::forge::{
+    MAX_IMAGE_DIMENSION, QR_ORIGIN_Y_OFFSET, barcodes, bitmap_size, parse_hex_color,
+    validate_raster_dimensions,
+};
 use crate::{ZplError, ZplResult};
-
-/// `sqrt(3) / 2` for pointy-top hexagonal cell geometry (MaxiCode).
-const HEX_SQRT3_OVER_2: f32 = 0.866_025_4;
-
-/// Maps unrotated local rectangle `(lx, ly, w, h)` inside a `(full_w, full_h)`
-/// symbol box into rotated canvas coordinates matching ZPL `'N'`/`'R'`/`'I'`/`'B'`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn transform_rect(
-    x: i32,
-    y: u32,
-    orientation: char,
-    full_w: u32,
-    full_h: u32,
-    lx: i32,
-    ly: i32,
-    w: u32,
-    h: u32,
-) -> Rect {
-    match orientation {
-        'R' => {
-            let nx = full_h as i32 - (ly + h as i32);
-            let ny = lx;
-            Rect::at(x + nx, y as i32 + ny).of_size(h, w)
-        }
-        'I' => {
-            let nx = full_w as i32 - (lx + w as i32);
-            let ny = full_h as i32 - (ly + h as i32);
-            Rect::at(x + nx, y as i32 + ny).of_size(w, h)
-        }
-        'B' => {
-            let nx = ly;
-            let ny = full_w as i32 - (lx + w as i32);
-            Rect::at(x + nx, y as i32 + ny).of_size(h, w)
-        }
-        _ => Rect::at(x + lx, y as i32 + ly).of_size(w, h),
-    }
-}
-
-/// Anchors bars at `^FO.x` for `'R'` (90° CW) so HRI below the bars sits to the
-/// left of `x`, matching Labelary's `^BCR` placement.
-#[inline]
-fn barcode_anchor_x(
-    x: u32,
-    orientation: char,
-    bars_offset_y: u32,
-    total_h: u32,
-    bars_h: u32,
-) -> i32 {
-    if orientation == 'R' {
-        let shift = total_h.saturating_sub(bars_offset_y.saturating_add(bars_h));
-        x as i32 - shift as i32
-    } else {
-        x as i32
-    }
-}
-
-/// Returns `true` if point `(dx, dy)` relative to a pointy-top regular hexagon
-/// center lies within circumradius `r`.
-#[inline]
-fn inside_pointy_hex(dx: f32, dy: f32, r: f32) -> bool {
-    let ax = dx.abs();
-    let ay = dy.abs();
-    let ap = r * HEX_SQRT3_OVER_2;
-    ax <= ap && ay <= r && (0.5 * ax + HEX_SQRT3_OVER_2 * ay) <= ap
-}
-
-/// Fraction of the `^BZ`/`^B5` field height used by half-height postal bars.
-const POSTAL_SHORT_RATIO: f32 = 0.4;
-
-/// Maximum approximate byte footprint of cached `^GIC` images (16 MiB).
-const GIC_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum number of cached `^GIC` entries.
-const GIC_CACHE_MAX_ENTRIES: usize = 64;
-
-/// Compact lookup key for decoded and resized `^GIC` images.
-///
-/// Never stores raw base64 payloads as keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct GicCacheKey {
-    fnv_hash: u64,
-    std_hash: u64,
-    data_len: usize,
-    target_w: u32,
-    target_h: u32,
-}
-
-impl GicCacheKey {
-    fn compute(data: &str, target_w: u32, target_h: u32) -> Self {
-        let bytes = data.as_bytes();
-        let mut fnv: u64 = 0xcbf29ce484222325;
-        for &b in bytes {
-            fnv ^= u64::from(b);
-            fnv = fnv.wrapping_mul(0x100000001b3);
-        }
-        let mut hasher = DefaultHasher::new();
-        hasher.write(bytes);
-        Self {
-            fnv_hash: fnv,
-            std_hash: hasher.finish(),
-            data_len: bytes.len(),
-            target_w,
-            target_h,
-        }
-    }
-}
-
-/// Decoded and resized `^GIC` image stored in minimal channel format.
-enum CachedGicImage {
-    Gray(GrayImage),
-    Rgb(RgbImage),
-}
-
-impl CachedGicImage {
-    fn from_rgb(img: RgbImage) -> Self {
-        if is_gray_rgb_image(&img) {
-            let (w, h) = img.dimensions();
-            let raw = img.into_raw();
-            let mut gray = Vec::with_capacity(raw.len() / 3);
-            for p in raw.as_chunks::<3>().0 {
-                gray.push(p[0]);
-            }
-            Self::Gray(GrayImage::from_raw(w, h, gray).expect("gray buffer size matches dims"))
-        } else {
-            Self::Rgb(img)
-        }
-    }
-
-    fn byte_size(&self) -> usize {
-        match self {
-            Self::Gray(img) => img.as_raw().len(),
-            Self::Rgb(img) => img.as_raw().len(),
-        }
-    }
-}
-
-struct GicCache {
-    inner: BoundedLruCache<GicCacheKey, Arc<CachedGicImage>>,
-}
-
-impl GicCache {
-    fn new(max_bytes: usize, max_entries: usize) -> Self {
-        Self {
-            inner: BoundedLruCache::new(max_bytes, max_entries),
-        }
-    }
-
-    fn get(&mut self, key: &GicCacheKey) -> Option<Arc<CachedGicImage>> {
-        self.inner.get(key)
-    }
-
-    fn insert(&mut self, key: GicCacheKey, image: Arc<CachedGicImage>) {
-        let byte_size = image.byte_size();
-        self.inner.insert_with_size(key, image, byte_size);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    #[cfg(test)]
-    fn total_bytes(&self) -> usize {
-        self.inner.total_bytes()
-    }
-}
-
-fn global_gic_cache() -> &'static Mutex<GicCache> {
-    static CACHE: OnceLock<Mutex<GicCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(GicCache::new(GIC_CACHE_MAX_BYTES, GIC_CACHE_MAX_ENTRIES)))
-}
-
-#[inline]
-fn is_color_rgb(rgb: [u8; 3]) -> bool {
-    rgb[0] != rgb[1] || rgb[1] != rgb[2]
-}
-
-#[inline]
-fn is_gray_rgb_image(img: &RgbImage) -> bool {
-    img.as_raw()
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .all(|p| p[0] == p[1] && p[1] == p[2])
-}
 
 #[inline]
 fn measure_text_width_scaled(font: &FontArc, scaled: &PxScaleFont<&FontArc>, text: &str) -> u32 {
@@ -234,39 +51,6 @@ fn measure_text_width_scaled(font: &FontArc, scaled: &PxScaleFont<&FontArc>, tex
         last = Some(gid);
     }
     w.ceil() as u32
-}
-
-/// Adaptive canvas starting as 1-byte/pixel grayscale (`L8`) and promoting
-/// lazily to 3-byte/pixel `RGB8` only when a non-grayscale color is drawn.
-enum Canvas {
-    Gray(GrayImage),
-    Rgb(RgbImage),
-}
-
-impl Canvas {
-    #[inline]
-    fn empty() -> Self {
-        Self::Gray(ImageBuffer::new(0, 0))
-    }
-
-    #[inline]
-    fn dimensions(&self) -> (u32, u32) {
-        match self {
-            Self::Gray(img) => img.dimensions(),
-            Self::Rgb(img) => img.dimensions(),
-        }
-    }
-
-    #[cfg(test)]
-    fn pixel_rgb(&self, x: u32, y: u32) -> [u8; 3] {
-        match self {
-            Self::Gray(img) => {
-                let l = img[(x, y)].0[0];
-                [l, l, l]
-            }
-            Self::Rgb(img) => img[(x, y)].0,
-        }
-    }
 }
 
 /// A rendering backend that produces PNG images.
@@ -325,88 +109,15 @@ impl PngBackend {
         self
     }
 
-    /// Lazily promotes the canvas from `Gray` (`L8`) to `Rgb` (`RGB8`).
-    fn promote_to_rgb(&mut self) -> &mut RgbImage {
-        if matches!(self.canvas, Canvas::Gray(_)) {
-            let gray = match std::mem::replace(&mut self.canvas, Canvas::empty()) {
-                Canvas::Gray(g) => g,
-                Canvas::Rgb(_) => unreachable!(),
-            };
-            let (w, h) = gray.dimensions();
-            let raw = gray.into_raw();
-            let mut rgb_buf = Vec::with_capacity(raw.len().saturating_mul(3));
-            for l in raw {
-                rgb_buf.push(l);
-                rgb_buf.push(l);
-                rgb_buf.push(l);
-            }
-            let rgb = RgbImage::from_raw(w, h, rgb_buf).expect("RGB buffer size matches dims");
-            self.canvas = Canvas::Rgb(rgb);
-            self.has_color = true;
-        }
-        match &mut self.canvas {
-            Canvas::Rgb(rgb) => rgb,
-            Canvas::Gray(_) => unreachable!(),
-        }
-    }
-
     #[inline]
     fn ensure_color(&mut self, rgb: [u8; 3]) {
-        if is_color_rgb(rgb) {
-            self.promote_to_rgb();
-        }
-    }
-
-    /// Inverts the colors within a specified rectangular area.
-    fn invert_rect(&mut self, rect: Rect) {
-        let (cw, ch) = self.canvas.dimensions();
-        let left = i64::from(rect.left());
-        let top = i64::from(rect.top());
-        let x_start = left.clamp(0, i64::from(cw)) as u32;
-        let y_start = top.clamp(0, i64::from(ch)) as u32;
-        let x_end = (left + i64::from(rect.width())).clamp(0, i64::from(cw)) as u32;
-        let y_end = (top + i64::from(rect.height())).clamp(0, i64::from(ch)) as u32;
-
-        match &mut self.canvas {
-            Canvas::Gray(img) => {
-                let stride = cw as usize;
-                let buf = img.as_mut();
-                for py in y_start..y_end {
-                    let row = py as usize * stride;
-                    for p in &mut buf[row + x_start as usize..row + x_end as usize] {
-                        *p ^= 255;
-                    }
-                }
-            }
-            Canvas::Rgb(img) => {
-                for py in y_start..y_end {
-                    for px in x_start..x_end {
-                        let pixel = &mut img[(px, py)];
-                        pixel.0[0] ^= 255;
-                        pixel.0[1] ^= 255;
-                        pixel.0[2] ^= 255;
-                    }
-                }
-            }
-        }
-    }
-
-    fn validate_draw_bounds(x: u32, y: u32, width: u32, height: u32) -> ZplResult<()> {
-        super::validate_raster_dimensions(width, height)?;
-        let right = i64::from(x) + i64::from(width);
-        let bottom = i64::from(y) + i64::from(height);
-        if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
-            return Err(ZplError::BackendError(format!(
-                "Drawing bounds exceed supported coordinates: ({x}, {y}), {width}x{height}"
-            )));
-        }
-        Ok(())
+        self.has_color = self.canvas.ensure_color(rgb);
     }
 
     fn validate_barcode_input(height: u32, module_width: u32, data: &str) -> ZplResult<()> {
-        super::validate_raster_dimensions(module_width.max(1), height)?;
+        validate_raster_dimensions(module_width.max(1), height)?;
         // Bound native encoding and numeric normalization before they allocate.
-        if data.len() > super::MAX_IMAGE_DIMENSION as usize {
+        if data.len() > MAX_IMAGE_DIMENSION as usize {
             return Err(ZplError::BackendError(
                 "Barcode data exceeds the raster input limit".into(),
             ));
@@ -414,147 +125,7 @@ impl PngBackend {
         Ok(())
     }
 
-    /// Returns whether continuous point `(px, py)` lies inside the rounded
-    /// rectangle `[0, w) x [0, h)` with corner radius `r`.
-    #[inline]
-    fn inside_rounded_rect(px: f32, py: f32, w: f32, h: f32, r: f32) -> bool {
-        if px < 0.0 || py < 0.0 || px >= w || py >= h {
-            return false;
-        }
-        if r <= 0.0 {
-            return true;
-        }
-        let r = r.min(w * 0.5).min(h * 0.5);
-        let dx = if px < r {
-            r - px
-        } else if px > w - r {
-            px - (w - r)
-        } else {
-            0.0
-        };
-        let dy = if py < r {
-            r - py
-        } else if py > h - r {
-            py - (h - r)
-        } else {
-            0.0
-        };
-        dx * dx + dy * dy <= r * r
-    }
-
-    #[inline]
-    fn paint_pixel(&mut self, px: u32, py: u32, color: Rgb<u8>, reverse_print: bool) {
-        match &mut self.canvas {
-            Canvas::Gray(img) => {
-                let p = &mut img[(px, py)].0[0];
-                if reverse_print {
-                    *p ^= 255;
-                } else {
-                    *p = color.0[0];
-                }
-            }
-            Canvas::Rgb(img) => {
-                let pixel = &mut img[(px, py)];
-                if reverse_print {
-                    pixel.0[0] ^= 255;
-                    pixel.0[1] ^= 255;
-                    pixel.0[2] ^= 255;
-                } else {
-                    *pixel = color;
-                }
-            }
-        }
-    }
-
-    /// Resolves shape stroke color for `^GB`/`^GC`/`^GE`/`^GD`.
-    ///
-    /// Returns `Ok(None)` for white shapes with `reverse_print` enabled (white
-    /// has no black ink to invert).
-    fn resolve_shape_color(
-        color: char,
-        custom_color: Option<&str>,
-        reverse_print: bool,
-    ) -> ZplResult<Option<Rgb<u8>>> {
-        if let Some(custom) = custom_color {
-            return Ok(Some(Rgb(super::parse_hex_color(Some(custom))?)));
-        }
-        if color == 'W' {
-            return if reverse_print {
-                Ok(None)
-            } else {
-                Ok(Some(Rgb([255, 255, 255])))
-            };
-        }
-        Ok(Some(Rgb([0, 0, 0])))
-    }
-
-    /// Rasterizes a solid or hollow ellipse directly onto the canvas without
-    /// opaque interior fills or temporary buffers.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_ellipse_ring(
-        &mut self,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        thickness: u32,
-        color: char,
-        custom_color: Option<String>,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        if width == 0 || height == 0 {
-            return Ok(());
-        }
-        Self::validate_draw_bounds(x, y, width, height)?;
-        let Some(draw_color) =
-            Self::resolve_shape_color(color, custom_color.as_deref(), reverse_print)?
-        else {
-            return Ok(());
-        };
-        if !reverse_print {
-            self.ensure_color(draw_color.0);
-        }
-
-        let rx = width as f32 * 0.5;
-        let ry = height as f32 * 0.5;
-        let t = thickness as f32;
-        let has_inner = rx > t && ry > t;
-        let irx = rx - t;
-        let iry = ry - t;
-
-        let (cw, ch) = self.canvas.dimensions();
-        let x_start = x.min(cw);
-        let y_start = y.min(ch);
-        let x_end = x.saturating_add(width).min(cw);
-        let y_end = y.saturating_add(height).min(ch);
-
-        for py in y_start..y_end {
-            let dy = (py - y) as f32 + 0.5 - ry;
-            let ndy2 = (dy / ry) * (dy / ry);
-            let idy2 = if has_inner {
-                (dy / iry) * (dy / iry)
-            } else {
-                2.0
-            };
-            for px in x_start..x_end {
-                let dx = (px - x) as f32 + 0.5 - rx;
-                let ndx = dx / rx;
-                if ndx * ndx + ndy2 > 1.0 {
-                    continue;
-                }
-                if has_inner {
-                    let idx = dx / irx;
-                    if idx * idx + idy2 <= 1.0 {
-                        continue;
-                    }
-                }
-                self.paint_pixel(px, py, draw_color, reverse_print);
-            }
-        }
-        Ok(())
-    }
-
-    fn get_text_width(
+    pub(super) fn get_text_width(
         &self,
         text: &str,
         font_char: char,
@@ -566,59 +137,12 @@ impl PngBackend {
             None => 0,
         }
     }
-
-    fn decode_resize_gic_cached(
-        data: &str,
-        width: u32,
-        height: u32,
-    ) -> ZplResult<Arc<CachedGicImage>> {
-        let trimmed = data.trim();
-        let key = GicCacheKey::compute(trimmed, width, height);
-        if let Ok(mut cache) = global_gic_cache().lock()
-            && let Some(hit) = cache.get(&key)
-        {
-            return Ok(hit);
-        }
-
-        let img = super::decode_color_image(trimmed)?;
-        let (orig_w, orig_h) = img.dimensions();
-        super::validate_raster_dimensions(orig_w, orig_h)?;
-        let (target_w, target_h) = match (width, height) {
-            (0, 0) => (orig_w, orig_h),
-            (w, 0) => {
-                let h = (orig_h as f64 * (w as f64 / orig_w as f64)).round() as u32;
-                (w, h)
-            }
-            (0, h) => {
-                let w = (orig_w as f64 * (h as f64 / orig_h as f64)).round() as u32;
-                (w, h)
-            }
-            (w, h) => (w, h),
-        };
-        super::validate_raster_dimensions(target_w, target_h)?;
-        let resized_img = if target_w != orig_w || target_h != orig_h {
-            image::imageops::resize(
-                &img,
-                target_w,
-                target_h,
-                image::imageops::FilterType::Lanczos3,
-            )
-        } else {
-            img
-        };
-
-        let cached = Arc::new(CachedGicImage::from_rgb(resized_img));
-        if let Ok(mut cache) = global_gic_cache().lock() {
-            cache.insert(key, Arc::clone(&cached));
-        }
-        Ok(cached)
-    }
 }
 
 impl ZplForgeBackend for PngBackend {
     fn setup_page(&mut self, width: f64, height: f64, resolution: f32) {
-        let w = (width as u32).min(super::MAX_IMAGE_DIMENSION);
-        let h = (height as u32).min(super::MAX_IMAGE_DIMENSION);
+        let w = (width as u32).min(MAX_IMAGE_DIMENSION);
+        let h = (height as u32).min(MAX_IMAGE_DIMENSION);
         match &mut self.canvas {
             Canvas::Gray(img) if img.width() == w && img.height() == h => {
                 if !self.cleared {
@@ -678,11 +202,11 @@ impl ZplForgeBackend for PngBackend {
         reverse_print: bool,
         color: Option<String>,
     ) -> ZplResult<()> {
-        let text_color = Rgb(super::parse_hex_color(color.as_deref())?);
+        let text_color = Rgb(parse_hex_color(color.as_deref())?);
         if text.is_empty() {
             return Ok(());
         }
-        super::validate_raster_dimensions(width.unwrap_or(1).max(1), height.unwrap_or(1).max(1))?;
+        validate_raster_dimensions(width.unwrap_or(1).max(1), height.unwrap_or(1).max(1))?;
 
         if !reverse_print {
             self.ensure_color(text_color.0);
@@ -713,7 +237,7 @@ impl ZplForgeBackend for PngBackend {
         // letters start exactly at the ZPL cell top (Zebra behavior).
         let ascent = scaled.ascent();
         let offset = (layout.baseline - ascent).round();
-        if !offset.is_finite() || offset.abs() > super::MAX_IMAGE_DIMENSION as f32 {
+        if !offset.is_finite() || offset.abs() > MAX_IMAGE_DIMENSION as f32 {
             return Err(ZplError::FontError(
                 "Text baseline offset exceeds raster limits".into(),
             ));
@@ -724,7 +248,7 @@ impl ZplForgeBackend for PngBackend {
         let text = text.as_ref();
         let text_w = measure_text_width_scaled(font_ref, &scaled, text).max(1);
         let font_h = (layout.cell_h.ceil() as u32).max(1);
-        super::validate_raster_dimensions(text_w, font_h)?;
+        validate_raster_dimensions(text_w, font_h)?;
 
         // Ink can rise above the cap line and descend below the character cell.
         // Keep that padding in the mask, then compensate at the blit anchor.
@@ -732,7 +256,7 @@ impl ZplForgeBackend for PngBackend {
         let top_pad = (-y_offset).max(0) as u32;
         let descent = scaled.descent();
         let ink_bottom = (layout.baseline - descent).ceil();
-        if !ink_bottom.is_finite() || ink_bottom.abs() > 2.0 * super::MAX_IMAGE_DIMENSION as f32 {
+        if !ink_bottom.is_finite() || ink_bottom.abs() > 2.0 * MAX_IMAGE_DIMENSION as f32 {
             return Err(ZplError::FontError(
                 "Text ink bounds exceed raster limits".into(),
             ));
@@ -745,10 +269,10 @@ impl ZplForgeBackend for PngBackend {
             .checked_add(top_pad)
             .and_then(|h| h.checked_add(bottom_pad))
             .ok_or_else(|| ZplError::FontError("Text raster dimensions overflow".into()))?;
-        super::validate_raster_dimensions(temp_w, temp_h)?;
+        validate_raster_dimensions(temp_w, temp_h)?;
 
         if !reverse_print && !matches!(orientation, 'R' | 'I' | 'B') {
-            Self::validate_draw_bounds(x, y, text_w, temp_h)?;
+            validate_draw_bounds(x, y, text_w, temp_h)?;
             let draw_x = (x as i32)
                 .checked_add(x_offset)
                 .ok_or_else(|| ZplError::FontError("Text coordinates overflow".into()))?;
@@ -894,15 +418,15 @@ impl ZplForgeBackend for PngBackend {
         let h = max(max(height, thickness), 1);
         let t = thickness;
         let r_out = (rounding.min(8) as f32 / 8.0) * (w.min(h) as f32 * 0.5);
-        Self::validate_draw_bounds(x, y, w, h)?;
+        validate_draw_bounds(x, y, w, h)?;
 
-        let Some(draw_color) =
-            Self::resolve_shape_color(color, custom_color.as_deref(), reverse_print)?
+        let Some(draw_rgb) = resolve_shape_rgb(color, custom_color.as_deref(), reverse_print)?
         else {
             return Ok(());
         };
+        let draw_color = Rgb(draw_rgb);
         if !reverse_print {
-            self.ensure_color(draw_color.0);
+            self.ensure_color(draw_rgb);
         }
 
         // Compare before doubling: an oversized thickness simply fills the box.
@@ -917,7 +441,7 @@ impl ZplForgeBackend for PngBackend {
             if !has_inner {
                 for py in y_start..y_end {
                     for px in x_start..x_end {
-                        self.paint_pixel(px, py, draw_color, reverse_print);
+                        self.canvas.paint_pixel(px, py, draw_color, reverse_print);
                     }
                 }
             } else {
@@ -928,14 +452,14 @@ impl ZplForgeBackend for PngBackend {
                 for py in y_start..y_end {
                     if py < inner_y0 || py >= inner_y1 {
                         for px in x_start..x_end {
-                            self.paint_pixel(px, py, draw_color, reverse_print);
+                            self.canvas.paint_pixel(px, py, draw_color, reverse_print);
                         }
                     } else {
                         for px in x_start..inner_x0 {
-                            self.paint_pixel(px, py, draw_color, reverse_print);
+                            self.canvas.paint_pixel(px, py, draw_color, reverse_print);
                         }
                         for px in inner_x1..x_end {
-                            self.paint_pixel(px, py, draw_color, reverse_print);
+                            self.canvas.paint_pixel(px, py, draw_color, reverse_print);
                         }
                     }
                 }
@@ -956,13 +480,13 @@ impl ZplForgeBackend for PngBackend {
             let cy = (py - y) as f32 + 0.5;
             for px in x_start..x_end {
                 let cx = (px - x) as f32 + 0.5;
-                if !Self::inside_rounded_rect(cx, cy, wf, hf, r_out) {
+                if !inside_rounded_rect(cx, cy, wf, hf, r_out) {
                     continue;
                 }
-                if has_inner && Self::inside_rounded_rect(cx - tf, cy - tf, iw, ih, r_in) {
+                if has_inner && inside_rounded_rect(cx - tf, cy - tf, iw, ih, r_in) {
                     continue;
                 }
-                self.paint_pixel(px, py, draw_color, reverse_print);
+                self.canvas.paint_pixel(px, py, draw_color, reverse_print);
             }
         }
         Ok(())
@@ -984,7 +508,7 @@ impl ZplForgeBackend for PngBackend {
         let diameter = radius
             .checked_mul(2)
             .ok_or_else(|| ZplError::BackendError("Circle dimensions overflow".into()))?;
-        self.draw_ellipse_ring(
+        let res = self.canvas.draw_ellipse_ring(
             x,
             y,
             diameter,
@@ -993,7 +517,9 @@ impl ZplForgeBackend for PngBackend {
             color,
             custom_color,
             reverse_print,
-        )
+        );
+        self.has_color = self.canvas.is_rgb();
+        res
     }
 
     fn draw_graphic_ellipse(
@@ -1007,7 +533,7 @@ impl ZplForgeBackend for PngBackend {
         custom_color: Option<String>,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        self.draw_ellipse_ring(
+        let res = self.canvas.draw_ellipse_ring(
             x,
             y,
             width,
@@ -1016,7 +542,9 @@ impl ZplForgeBackend for PngBackend {
             color,
             custom_color,
             reverse_print,
-        )
+        );
+        self.has_color = self.canvas.is_rgb();
+        res
     }
 
     fn draw_graphic_field(
@@ -1028,14 +556,14 @@ impl ZplForgeBackend for PngBackend {
         data: &[u8],
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let expected_bytes = super::bitmap_size(width, height)?;
+        let expected_bytes = bitmap_size(width, height)?;
         if data.len() != expected_bytes {
             return Err(ZplError::ImageError(format!(
                 "Graphic field data length mismatch: expected {expected_bytes}, got {}",
                 data.len()
             )));
         }
-        Self::validate_draw_bounds(x, y, width, height)?;
+        validate_draw_bounds(x, y, width, height)?;
         let row_bytes = width.div_ceil(8) as usize;
         let (cw, ch) = self.canvas.dimensions();
         let (cw_i, ch_i) = (i64::from(cw), i64::from(ch));
@@ -1132,8 +660,8 @@ impl ZplForgeBackend for PngBackend {
         height: u32,
         data: &str,
     ) -> ZplResult<()> {
-        super::validate_raster_dimensions(width.max(1), height.max(1))?;
-        let cached = Self::decode_resize_gic_cached(data, width, height)?;
+        validate_raster_dimensions(width.max(1), height.max(1))?;
+        let cached = decode_resize_gic_cached(data, width, height)?;
         match cached.as_ref() {
             CachedGicImage::Gray(src) => match &mut self.canvas {
                 Canvas::Gray(dst) => overlay(dst, src, x as i64, y as i64),
@@ -1157,7 +685,8 @@ impl ZplForgeBackend for PngBackend {
                 }
             },
             CachedGicImage::Rgb(src) => {
-                let dst = self.promote_to_rgb();
+                let dst = self.canvas.promote_to_rgb();
+                self.has_color = true;
                 overlay(dst, src, x as i64, y as i64);
             }
         }
@@ -1250,7 +779,7 @@ impl ZplForgeBackend for PngBackend {
             barcodes::encode_qrcode(error_correction, model, mag, mask_opt, data)
         })?;
         let y = y
-            .checked_add(super::QR_ORIGIN_Y_OFFSET)
+            .checked_add(QR_ORIGIN_Y_OFFSET)
             .ok_or_else(|| ZplError::BackendError("QR origin coordinates overflow".into()))?;
         self.render_encoded_barcode(
             x,
@@ -1719,19 +1248,19 @@ impl ZplForgeBackend for PngBackend {
         diagonal_orientation: char,
         reverse_print: bool,
     ) -> ZplResult<()> {
-        let Some(draw_color) =
-            Self::resolve_shape_color(color, custom_color.as_deref(), reverse_print)?
+        let Some(draw_rgb) = resolve_shape_rgb(color, custom_color.as_deref(), reverse_print)?
         else {
             return Ok(());
         };
+        let draw_color = Rgb(draw_rgb);
         if !reverse_print {
-            self.ensure_color(draw_color.0);
+            self.ensure_color(draw_rgb);
         }
 
         let w = max(width, 1);
         let h = max(height, 1);
         let t = max(thickness, 1);
-        Self::validate_draw_bounds(x, y, w.saturating_add(t), h)?;
+        validate_draw_bounds(x, y, w.saturating_add(t), h)?;
 
         let (cw, ch) = self.canvas.dimensions();
         let y_start = y.min(ch);
@@ -1763,7 +1292,7 @@ impl ZplForgeBackend for PngBackend {
             let px_start = x.saturating_add(dx_start).min(cw);
             let px_end = x.saturating_add(dx_end).min(cw);
             for px in px_start..px_end {
-                self.paint_pixel(px, py, draw_color, reverse_print);
+                self.canvas.paint_pixel(px, py, draw_color, reverse_print);
             }
         }
         Ok(())
@@ -1786,735 +1315,16 @@ impl ZplForgeBackend for PngBackend {
     }
 }
 
-impl PngBackend {
-    #[inline]
-    fn paint_rect(&mut self, rect: Rect, reverse_print: bool) {
-        if rect.width() == 0 || rect.height() == 0 {
-            return;
-        }
-        if reverse_print {
-            self.invert_rect(rect);
-        } else {
-            match &mut self.canvas {
-                Canvas::Gray(img) => draw_filled_rect_mut(img, rect, Luma([0])),
-                Canvas::Rgb(img) => draw_filled_rect_mut(img, rect, Rgb([0, 0, 0])),
-            }
-        }
-    }
-
-    /// Unified renderer for any [`EncodedBarcode`] geometry variant with
-    /// orientation (`'N'`, `'R'`, `'I'`, `'B'`), `reverse_print` (XOR), and
-    /// rotated / above-anchored / EAN-UPC split HRI.
-    #[allow(clippy::too_many_arguments)]
-    fn render_encoded_barcode(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        bar_height: u32,
-        module_width: u32,
-        cell_w: u32,
-        cell_h: u32,
-        encoded: &EncodedBarcode,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let hri = encoded.hri.as_ref();
-        match &encoded.geometry {
-            BarcodeGeometry::Linear {
-                bars,
-                total_modules,
-                guard_extend,
-            } => self.render_linear(
-                x,
-                y,
-                orientation,
-                bar_height,
-                module_width,
-                bars,
-                *total_modules,
-                *guard_extend,
-                hri,
-                reverse_print,
-            ),
-            BarcodeGeometry::Postal {
-                bars,
-                total_width_modules,
-            } => self.render_postal(
-                x,
-                y,
-                orientation,
-                bar_height,
-                module_width,
-                bars,
-                *total_width_modules,
-                hri,
-                reverse_print,
-            ),
-            BarcodeGeometry::BitGrid(grid) => self.render_bit_grid(
-                x,
-                y,
-                orientation,
-                cell_w,
-                cell_h,
-                module_width,
-                grid,
-                hri,
-                reverse_print,
-            ),
-            BarcodeGeometry::StackedRows { rows } => {
-                self.render_stacked_rows(x, y, orientation, module_width, rows, hri, reverse_print)
-            }
-            BarcodeGeometry::HexGrid(grid) => self.render_hex_grid(x, y, grid, reverse_print),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_linear(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        bar_height: u32,
-        module_width: u32,
-        bars: &[LinearBar],
-        total_modules: f32,
-        guard_extend: bool,
-        hri: Option<&HriSpec>,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let mw = module_width.max(1);
-        let mw_f = mw as f32;
-        let bars_w = (total_modules * mw_f).ceil().max(0.0) as u32;
-        let bars_h = bar_height;
-        if bars_w == 0 || bars_h == 0 {
-            return Ok(());
-        }
-
-        let (bars_offset_y, total_h, hri_metrics) = Self::layout_hri(bars_h, mw, hri)?;
-        let anchor_x = barcode_anchor_x(x, orientation, bars_offset_y, total_h, bars_h);
-        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
-            (total_h, bars_w)
-        } else {
-            (bars_w, total_h)
-        };
-        Self::validate_draw_bounds(x, y, draw_w, draw_h)?;
-
-        let guard_ext = if guard_extend {
-            hri_metrics
-                .filter(|_| hri.is_some_and(|h| !h.above))
-                .map_or(0, |(_, _, _, _)| {
-                    let ext_mod = hri
-                        .and_then(|h| h.split_segments.as_ref())
-                        .map_or(6.0, |s| s.guard_ext_modules);
-                    ((ext_mod * mw_f).round() as u32 + 1).min(total_h.saturating_sub(bars_h))
-                })
-        } else {
-            0
-        };
-
-        for bar in bars {
-            let bx = (bar.x * mw_f).round() as i32;
-            let bx2 = ((bar.x + bar.width) * mw_f).round() as i32;
-            let bw = (bx2 - bx).max(1) as u32;
-            let bh = if bar.kind == BarKind::Guard {
-                bars_h.saturating_add(guard_ext)
-            } else {
-                bars_h
-            };
-            let rect = transform_rect(
-                anchor_x,
-                y,
-                orientation,
-                bars_w,
-                total_h,
-                bx,
-                bars_offset_y as i32,
-                bw,
-                bh,
-            );
-            self.paint_rect(rect, reverse_print);
-        }
-
-        if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
-            let text_ly = if spec.above { 0 } else { bars_h + gap };
-            if let Some(split) = &spec.split_segments {
-                self.render_hri_split(
-                    anchor_x,
-                    y,
-                    orientation,
-                    bars_w,
-                    total_h,
-                    text_ly,
-                    mw_f,
-                    font_char,
-                    text_h,
-                    text_w,
-                    split,
-                    reverse_print,
-                )?;
-            } else {
-                self.render_hri_plain(
-                    anchor_x,
-                    y,
-                    orientation,
-                    bars_w,
-                    total_h,
-                    text_ly,
-                    font_char,
-                    text_h,
-                    text_w,
-                    &spec.text,
-                    reverse_print,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_postal(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        height: u32,
-        module_width: u32,
-        bars: &[PostalBar],
-        total_width_modules: f32,
-        hri: Option<&HriSpec>,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let mw = module_width.max(1);
-        let mw_f = mw as f32;
-        let full_w = (total_width_modules * mw_f).ceil().max(0.0) as u32;
-        if full_w == 0 || height == 0 || bars.is_empty() {
-            return Ok(());
-        }
-
-        let (bars_offset_y, total_h, hri_metrics) = Self::layout_hri(height, mw, hri)?;
-        let anchor_x = barcode_anchor_x(x, orientation, bars_offset_y, total_h, height);
-        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
-            (total_h, full_w)
-        } else {
-            (full_w, total_h)
-        };
-        Self::validate_draw_bounds(x, y, draw_w, draw_h)?;
-
-        let short_h = ((height as f32) * POSTAL_SHORT_RATIO).round() as u32;
-        if short_h == 0 {
-            return Err(ZplError::BackendError(
-                "Postal short bars have zero height".into(),
-            ));
-        }
-
-        for bar in bars {
-            let h = match bar.height {
-                PostalBarHeight::Full => height,
-                PostalBarHeight::Half => short_h,
-            };
-            // Short bars are bottom-aligned with the full-height bars.
-            let top = height.saturating_sub(h);
-            let lx = (bar.x_modules * mw_f).round() as i32;
-            let bw = (bar.width_modules * mw_f).round().max(1.0) as u32;
-            let rect = transform_rect(
-                anchor_x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                lx,
-                (bars_offset_y + top) as i32,
-                bw,
-                h,
-            );
-            self.paint_rect(rect, reverse_print);
-        }
-
-        if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
-            let text_ly = if spec.above { 0 } else { height + gap };
-            self.render_hri_plain(
-                anchor_x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                &spec.text,
-                reverse_print,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Renders a packed 2D [`BitGrid`] using `grid.row_runs(y)` horizontal
-    /// run-length merging (1 filled rectangle per contiguous dark run).
-    #[allow(clippy::too_many_arguments)]
-    fn render_bit_grid(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        cell_w: u32,
-        cell_h: u32,
-        hri_module_width: u32,
-        grid: &BitGrid,
-        hri: Option<&HriSpec>,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let cw = cell_w.max(1);
-        let ch = cell_h.max(1);
-        let bw = u32::try_from(grid.width)
-            .map_err(|_| ZplError::BackendError("Barcode grid width overflows".into()))?;
-        let bh = u32::try_from(grid.height)
-            .map_err(|_| ZplError::BackendError("Barcode grid height overflows".into()))?;
-        let full_w = bw
-            .checked_mul(cw)
-            .ok_or_else(|| ZplError::BackendError("Barcode width overflows".into()))?;
-        let full_h = bh
-            .checked_mul(ch)
-            .ok_or_else(|| ZplError::BackendError("Barcode height overflows".into()))?;
-        if full_w == 0 || full_h == 0 {
-            return Ok(());
-        }
-
-        let (grid_offset_y, total_h, hri_metrics) =
-            Self::layout_hri(full_h, hri_module_width.max(1), hri)?;
-        let anchor_x = barcode_anchor_x(x, orientation, grid_offset_y, total_h, full_h);
-        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
-            (total_h, full_w)
-        } else {
-            (full_w, total_h)
-        };
-        Self::validate_draw_bounds(x, y, draw_w, draw_h)?;
-
-        for gy in 0..grid.height {
-            let ly = (grid_offset_y + gy as u32 * ch) as i32;
-            for (start_x, run_len) in grid.row_runs(gy) {
-                let lx = (start_x as u32 * cw) as i32;
-                let run_w = run_len as u32 * cw;
-                let rect =
-                    transform_rect(anchor_x, y, orientation, full_w, total_h, lx, ly, run_w, ch);
-                self.paint_rect(rect, reverse_print);
-            }
-        }
-
-        if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
-            let text_ly = if spec.above { 0 } else { full_h + gap };
-            self.render_hri_plain(
-                anchor_x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                &spec.text,
-                reverse_print,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Renders multi-row stacked linear barcodes (`^BB` Codablock-F, `^BT` TLC39).
-    #[allow(clippy::too_many_arguments)]
-    fn render_stacked_rows(
-        &mut self,
-        x: u32,
-        y: u32,
-        orientation: char,
-        module_width: u32,
-        rows: &[StackedRow],
-        hri: Option<&HriSpec>,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let scale = module_width.max(1) as f32;
-        let full_w = rows
-            .iter()
-            .map(|r| (r.total_modules * scale).ceil().max(0.0) as u32)
-            .max()
-            .unwrap_or(0);
-        let full_h = rows
-            .iter()
-            .map(|r| ((r.y_modules + r.height_modules) * scale).ceil().max(0.0) as u32)
-            .max()
-            .unwrap_or(0);
-        if full_w == 0 || full_h == 0 {
-            return Ok(());
-        }
-
-        let (rows_offset_y, total_h, hri_metrics) =
-            Self::layout_hri(full_h, module_width.max(1), hri)?;
-        let anchor_x = barcode_anchor_x(x, orientation, rows_offset_y, total_h, full_h);
-        let (draw_w, draw_h) = if matches!(orientation, 'R' | 'B') {
-            (total_h, full_w)
-        } else {
-            (full_w, total_h)
-        };
-        Self::validate_draw_bounds(x, y, draw_w, draw_h)?;
-
-        for row in rows {
-            let ry = (row.y_modules * scale).round() as i32;
-            let ry2 = ((row.y_modules + row.height_modules) * scale).round() as i32;
-            let rh = (ry2 - ry).max(1) as u32;
-            let ly = rows_offset_y as i32 + ry;
-            for bar in &row.bars {
-                let bx = (bar.x * scale).round() as i32;
-                let bx2 = ((bar.x + bar.width) * scale).round() as i32;
-                let bw = (bx2 - bx).max(1) as u32;
-                let rect =
-                    transform_rect(anchor_x, y, orientation, full_w, total_h, bx, ly, bw, rh);
-                self.paint_rect(rect, reverse_print);
-            }
-        }
-
-        if let (Some(spec), Some((font_char, text_h, text_w, gap))) = (hri, hri_metrics) {
-            let text_ly = if spec.above { 0 } else { full_h + gap };
-            self.render_hri_plain(
-                anchor_x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                &spec.text,
-                reverse_print,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Renders a UPS MaxiCode hexagonal symbol (`^BD`) with DPI-scaled ~1" × 1"
-    /// dimensions, odd-row half-module stagger, and 3 concentric bullseye finder rings.
-    fn render_hex_grid(
-        &mut self,
-        x: u32,
-        y: u32,
-        grid: &HexGrid,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        if grid.cols == 0 || grid.rows == 0 {
-            return Ok(());
-        }
-        let dpi = if self.resolution.is_finite() && self.resolution > 0.0 {
-            self.resolution
-        } else {
-            203.0
-        };
-        // Standard MaxiCode 1-inch width (`cols + 0.5` pitch units), matching `pdf_native.rs`.
-        let pitch_x = (dpi / (grid.cols as f32 + 0.5)).max(3.0);
-        let pitch_y = pitch_x * HEX_SQRT3_OVER_2;
-        let hex_r = pitch_x / 3.0_f32.sqrt();
-        let draw_r = hex_r * 0.90;
-        let draw_ap = draw_r * HEX_SQRT3_OVER_2;
-
-        let sym_w = ((grid.cols as f32 + 0.5) * pitch_x).ceil() as u32;
-        let sym_h = ((grid.rows.saturating_sub(1) as f32) * pitch_y + 2.0 * hex_r).ceil() as u32;
-        Self::validate_draw_bounds(x, y, sym_w, sym_h)?;
-
-        let (cw, ch) = self.canvas.dimensions();
-        let black = Rgb([0, 0, 0]);
-
-        for row in 0..grid.rows {
-            let cy = y as f32 + row as f32 * pitch_y + hex_r;
-            let row_offset = if HexGrid::row_is_offset(row) {
-                1.0
-            } else {
-                0.5
-            };
-            let py0 = ((cy - draw_r).floor().max(0.0) as u32).min(ch);
-            let py1 = ((cy + draw_r).ceil().max(0.0) as u32).min(ch);
-            for col in 0..grid.cols {
-                if !grid.is_set(row, col) {
-                    continue;
-                }
-                let cx = x as f32 + (col as f32 + row_offset) * pitch_x;
-                let px0 = ((cx - draw_ap).floor().max(0.0) as u32).min(cw);
-                let px1 = ((cx + draw_ap).ceil().max(0.0) as u32).min(cw);
-                for py in py0..py1 {
-                    let dy = (py as f32 + 0.5) - cy;
-                    for px in px0..px1 {
-                        let dx = (px as f32 + 0.5) - cx;
-                        if inside_pointy_hex(dx, dy, draw_r) {
-                            self.paint_pixel(px, py, black, reverse_print);
-                        }
-                    }
-                }
-            }
-        }
-
-        if grid.bullseye {
-            // Standard MaxiCode center sits at row 16 (even), col 14.5 in pitch units.
-            let bull_cx = x as f32 + 14.5 * pitch_x;
-            let bull_cy = y as f32 + 16.0 * pitch_y + hex_r;
-            // ISO/IEC 16023 ring radii in pitch_x units, matching `pdf_native.rs`.
-            const BULLSEYE_RINGS: [(f32, f32); 3] = [(0.63, 1.39), (2.15, 2.91), (3.67, 4.43)];
-            let outer = BULLSEYE_RINGS[2].1 * pitch_x;
-            let px0 = ((bull_cx - outer).floor().max(0.0) as u32).min(cw);
-            let px1 = ((bull_cx + outer).ceil().max(0.0) as u32).min(cw);
-            let py0 = ((bull_cy - outer).floor().max(0.0) as u32).min(ch);
-            let py1 = ((bull_cy + outer).ceil().max(0.0) as u32).min(ch);
-
-            let r1_in = (BULLSEYE_RINGS[0].0 * pitch_x).powi(2);
-            let r1_out = (BULLSEYE_RINGS[0].1 * pitch_x).powi(2);
-            let r2_in = (BULLSEYE_RINGS[1].0 * pitch_x).powi(2);
-            let r2_out = (BULLSEYE_RINGS[1].1 * pitch_x).powi(2);
-            let r3_in = (BULLSEYE_RINGS[2].0 * pitch_x).powi(2);
-            let r3_out = (BULLSEYE_RINGS[2].1 * pitch_x).powi(2);
-
-            for py in py0..py1 {
-                let dy = (py as f32 + 0.5) - bull_cy;
-                let dy2 = dy * dy;
-                for px in px0..px1 {
-                    let dx = (px as f32 + 0.5) - bull_cx;
-                    let d2 = dx * dx + dy2;
-                    let in_ring = (r1_in..=r1_out).contains(&d2)
-                        || (r2_in..=r2_out).contains(&d2)
-                        || (r3_in..=r3_out).contains(&d2);
-                    if in_ring {
-                        self.paint_pixel(px, py, black, reverse_print);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Computes vertical offset for bars, total symbol height including HRI band,
-    /// and HRI font metrics when HRI is enabled.
-    #[allow(clippy::type_complexity)]
-    fn layout_hri(
-        bars_h: u32,
-        module_width: u32,
-        hri: Option<&HriSpec>,
-    ) -> ZplResult<(u32, u32, Option<(char, u32, u32, u32)>)> {
-        let Some(spec) = hri else {
-            return Ok((0, bars_h, None));
-        };
-        let (font_char, text_h, text_w, base_gap) =
-            crate::engine::font::interpretation_metrics(module_width);
-        // Split EAN/UPC HRI sits 4 dots below normal bars (y=154..167 at h=100)
-        // tucked cleanly beside the extended guard bars (y=50..162).
-        let gap = if spec.split_segments.is_some() {
-            base_gap.min(4)
-        } else {
-            base_gap
-        };
-        let hri_band = text_h
-            .checked_add(gap)
-            .ok_or_else(|| ZplError::BackendError("Barcode HRI band overflows".into()))?;
-        let total_h = bars_h
-            .checked_add(hri_band)
-            .ok_or_else(|| ZplError::BackendError("Barcode height overflows".into()))?;
-        let bars_offset_y = if spec.above { hri_band } else { 0 };
-        Ok((
-            bars_offset_y,
-            total_h,
-            Some((font_char, text_h, text_w, gap)),
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_hri_segment(
-        &mut self,
-        x: i32,
-        y: u32,
-        orientation: char,
-        full_w: u32,
-        total_h: u32,
-        lx: i32,
-        ly: u32,
-        font_char: char,
-        text_h: u32,
-        text_w: u32,
-        text: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let seg_w = self
-            .get_text_width(text, font_char, Some(text_h), Some(text_w))
-            .max(1);
-        let rect = transform_rect(
-            x,
-            y,
-            orientation,
-            full_w,
-            total_h,
-            lx,
-            ly as i32,
-            seg_w,
-            text_h,
-        );
-        let tx = rect.left().max(0) as u32;
-        let ty = rect.top().max(0) as u32;
-        self.draw_text(
-            tx,
-            ty,
-            font_char,
-            Some(text_h),
-            Some(text_w),
-            orientation,
-            text,
-            reverse_print,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_hri_plain(
-        &mut self,
-        x: i32,
-        y: u32,
-        orientation: char,
-        full_w: u32,
-        total_h: u32,
-        text_ly: u32,
-        font_char: char,
-        text_h: u32,
-        text_w: u32,
-        text: &str,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let tw = self.get_text_width(text, font_char, Some(text_h), Some(text_w));
-        let lx = if full_w > tw {
-            ((full_w - tw) / 2) as i32
-        } else {
-            0
-        };
-        self.render_hri_segment(
-            x,
-            y,
-            orientation,
-            full_w,
-            total_h,
-            lx,
-            text_ly,
-            font_char,
-            text_h,
-            text_w,
-            text,
-            reverse_print,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_hri_split(
-        &mut self,
-        x: i32,
-        y: u32,
-        orientation: char,
-        full_w: u32,
-        total_h: u32,
-        text_ly: u32,
-        mw_f: f32,
-        font_char: char,
-        text_h: u32,
-        text_w: u32,
-        split: &HriSplit,
-        reverse_print: bool,
-    ) -> ZplResult<()> {
-        let center_in = |start_mod: f32, end_mod: f32, txt: &str, backend: &Self| -> i32 {
-            let tw = backend.get_text_width(txt, font_char, Some(text_h), Some(text_w)) as f32;
-            (((start_mod + end_mod) * mw_f - tw) * 0.5).round() as i32
-        };
-
-        if let Some(lg) = &split.left_guard {
-            let tw = self.get_text_width(lg, font_char, Some(text_h), Some(text_w)) as f32;
-            // Font A carries a 1*mw trailing cell gap and -0.5*mw x_offset;
-            // compensate so the glyph's ink right edge lands on left_guard_x_mod.
-            let lx = (split.left_guard_x_mod * mw_f - tw + 1.5 * mw_f).round() as i32;
-            self.render_hri_segment(
-                x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                lx,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                lg,
-                reverse_print,
-            )?;
-        }
-
-        if !split.left_group.is_empty() {
-            let (s_mod, e_mod) = split.left_group_range;
-            let lx_l = center_in(s_mod, e_mod, &split.left_group, self);
-            self.render_hri_segment(
-                x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                lx_l,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                &split.left_group,
-                reverse_print,
-            )?;
-        }
-
-        if !split.right_group.is_empty()
-            && let Some((s_mod, e_mod)) = split.right_group_range
-        {
-            let lx_r = center_in(s_mod, e_mod, &split.right_group, self);
-            self.render_hri_segment(
-                x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                lx_r,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                &split.right_group,
-                reverse_print,
-            )?;
-        }
-
-        if let (Some(rg), Some(r_mod)) = (&split.right_guard, split.right_guard_x_mod) {
-            let lx = (r_mod * mw_f - 0.5 * mw_f).round() as i32;
-            self.render_hri_segment(
-                x,
-                y,
-                orientation,
-                full_w,
-                total_h,
-                lx,
-                text_ly,
-                font_char,
-                text_h,
-                text_w,
-                rg,
-                reverse_print,
-            )?;
-        }
-
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::canvas::HEX_SQRT3_OVER_2;
+    use super::gic_cache::{GicCache, GicCacheKey};
     use super::*;
+    use crate::forge::barcodes::{
+        BarKind, BarcodeGeometry, BitGrid, EncodedBarcode, HexGrid, LinearBar, PostalBarHeight,
+        StackedRow,
+    };
+    use image::{GrayImage, RgbImage};
 
     fn new_canvas(w: u32, h: u32) -> PngBackend {
         let mut backend = PngBackend::new();
@@ -3023,8 +1833,8 @@ mod tests {
     fn gic_cache_hit_and_byte_budget_eviction() {
         let logo = ImageBuffer::from_pixel(3, 3, Rgb([12, 34, 56]));
         let data = encode_png_b64(&logo);
-        let first = PngBackend::decode_resize_gic_cached(&data, 0, 0).unwrap();
-        let second = PngBackend::decode_resize_gic_cached(&data, 0, 0).unwrap();
+        let first = decode_resize_gic_cached(&data, 0, 0).unwrap();
+        let second = decode_resize_gic_cached(&data, 0, 0).unwrap();
         assert!(
             Arc::ptr_eq(&first, &second),
             "repeated ^GIC decode must return cached Arc"
