@@ -759,14 +759,14 @@ mod tests {
     #[test]
     fn proportional_p_through_v_use_condensed_sans_sized_by_base_w() {
         let fm = FontManager::default();
-        for (ch, bh, bw, base) in [
-            ('P', 20, 18, 16.0),
-            ('Q', 28, 24, 22.0),
-            ('R', 35, 31, 28.0),
-            ('S', 40, 35, 32.0),
-            ('T', 48, 42, 38.0),
-            ('U', 59, 53, 47.0),
-            ('V', 80, 71, 64.0),
+        for (ch, bh, bw) in [
+            ('P', 20, 18),
+            ('Q', 28, 24),
+            ('R', 35, 31),
+            ('S', 40, 35),
+            ('T', 48, 42),
+            ('U', 59, 53),
+            ('V', 80, 71),
         ] {
             assert_eq!(fm.resolve_font_name(ch), Some("TeX Gyre Heros Cn"));
             let (font, layout) = fm.text_layout(ch, Some(bh), Some(bw)).unwrap();
@@ -777,7 +777,7 @@ mod tests {
                 "font {ch} em_y={em_y} vs {bw}"
             );
             #[cfg(any(feature = "png", feature = "pdf"))]
-            assert_eq!(layout.baseline, base);
+            assert_eq!(layout.baseline, bitmap_cell(ch).unwrap().baseline);
             assert!(scaled.h_advance(font.glyph_id('V')) > 0.0);
         }
         // Adjacent fixed-width fonts remain unaffected.

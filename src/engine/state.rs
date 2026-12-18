@@ -11,8 +11,6 @@ pub struct ZplInstructionState {
     pub label_reverse: bool,
     /// Default field orientation (`^FW`), initialized to `'N'`.
     pub default_orientation: char,
-    /// Default field justification (`^FW`), optional (`0`/`1`/`2`).
-    pub default_justification: Option<u32>,
     /// Persistent default font (`^CF`), initialized to `'A'`.
     pub default_font: ZplInstructionFont,
     /// Field origin coordinates (`^FO`).
@@ -59,7 +57,6 @@ impl Default for ZplInstructionState {
             label_home: ZplInstructionPosition::default(),
             label_reverse: false,
             default_orientation: 'N',
-            default_justification: None,
             default_font: ZplInstructionFont::default(),
             position: ZplInstructionPosition::default(),
             typeset: ZplInstructionTypeset::default(),
@@ -84,23 +81,16 @@ impl Default for ZplInstructionState {
 }
 
 impl ZplInstructionState {
-    /// Resets per-field state after `^FS`, preserving label-level defaults and custom colors.
+    /// Resets per-field state after `^FS`, preserving label-level defaults.
     pub fn reset_field_state(&mut self) {
-        let text_color = self.font.color.take();
-        let line_color = self.attributes.custom_line_color.take();
-
         self.position = ZplInstructionPosition::default();
         self.typeset = ZplInstructionTypeset::default();
         self.metrics = ZplInstructionMetrics::default();
-        self.attributes = ZplInstructionAttributes {
-            custom_line_color: line_color,
-            ..ZplInstructionAttributes::default()
-        };
+        self.attributes = ZplInstructionAttributes::default();
         self.params.rounding = 0;
         self.params.model = 0;
         self.params.mask = 0;
         self.font = self.default_font.clone();
-        self.font.color = text_color;
         self.reverse = false;
         self.value = None;
         self.graphic_data = None;
@@ -165,8 +155,6 @@ pub struct ZplInstructionAttributes {
     pub error_correction: Option<char>,
     /// Line color identifier ('B' for black, 'W' for white).
     pub line_color: Option<char>,
-    /// Custom line color in hex format.
-    pub custom_line_color: Option<String>,
 }
 
 /// Algorithm-specific values and complex parameters.
@@ -193,8 +181,6 @@ pub struct ZplInstructionFont {
     pub height: Option<u32>,
     /// Character width in dots.
     pub width: Option<u32>,
-    /// Custom text color in hex format.
-    pub color: Option<String>,
 }
 
 impl Default for ZplInstructionFont {
@@ -204,7 +190,6 @@ impl Default for ZplInstructionFont {
             orientation: None,
             height: None,
             width: None,
-            color: None,
         }
     }
 }
@@ -256,10 +241,7 @@ pub struct BarcodeExtra {
 }
 
 /// Supported instruction types for rendering.
-#[allow(dead_code)]
 pub enum ZplInstructionType {
-    /// Plain or formatted text.
-    Text,
     /// Rectangular box.
     GraphicBox,
     /// Circle graphic.

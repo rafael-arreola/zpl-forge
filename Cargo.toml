@@ -27,7 +27,7 @@ exclude = [
 
 [dependencies]
 
-ab_glyph = "0.2.32"
+ab_glyph = "0.2.33"
 nom = "8.0"
 thiserror = "2.0"
 

@@ -2,7 +2,7 @@ use super::commons::{Barcode1DKind, Justification, YesNo};
 
 /// Represents the supported ZPL commands in the AST.
 #[derive(Debug, Clone)]
-#[allow(dead_code, clippy::enum_variant_names)]
+#[allow(clippy::enum_variant_names)]
 pub enum Command {
     /// ^XA - Start Format
     /// Starts the definition of a label format.

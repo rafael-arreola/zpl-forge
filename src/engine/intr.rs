@@ -267,13 +267,10 @@ impl<'a> ZplInstructionBuilder<'a> {
 
                 cmd::Command::FieldOrientation {
                     orientation,
-                    justification,
+                    justification: _,
                 } => {
                     if let Some(o) = *orientation {
                         self.state.default_orientation = o;
-                    }
-                    if let Some(z) = *justification {
-                        self.state.default_justification = Some(z);
                     }
                 }
 
@@ -332,9 +329,7 @@ impl<'a> ZplInstructionBuilder<'a> {
                         self.state.default_font.width = Some(w);
                     }
                     if !field_font_overridden {
-                        let color = self.state.font.color.take();
                         self.state.font = self.state.default_font.clone();
-                        self.state.font.color = color;
                     }
                 }
 
@@ -450,13 +445,11 @@ impl<'a> ZplInstructionBuilder<'a> {
                 cmd::Command::GraphicTextColor { color } => {
                     let rgb = crate::limits::parse_hex_color(Some(color))?;
                     current_text_rgb = Some(rgb);
-                    self.state.font.color = Some(color.clone());
                 }
 
                 cmd::Command::GraphicLineColor { color } => {
                     let rgb = crate::limits::parse_hex_color(Some(color))?;
                     current_line_rgb = Some(rgb);
-                    self.state.attributes.custom_line_color = Some(color.clone());
                 }
 
                 cmd::Command::DownloadGraphic {
@@ -1349,25 +1342,6 @@ impl<'a> ZplInstructionBuilder<'a> {
                                     mpdf_row_height: self.state.barcode_extra.tlc_mpdf_row_height,
                                     data,
                                     reverse_print,
-                                    condition,
-                                });
-                            }
-                            state::ZplInstructionType::Text => {
-                                instructions.push(common::ZplInstruction::Text {
-                                    x,
-                                    y,
-                                    font: self.state.font.font_name,
-                                    height: self.state.font.height,
-                                    width: self.state.font.width,
-                                    orientation: self
-                                        .state
-                                        .font
-                                        .orientation
-                                        .unwrap_or(default_orient),
-                                    text: data,
-                                    reverse_print,
-                                    color: current_text_rgb,
-                                    block: self.state.field_block.take(),
                                     condition,
                                 });
                             }
