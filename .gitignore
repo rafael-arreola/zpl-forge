@@ -3,18 +3,16 @@
 *.ttf
 !src/assets/*.ttf
 .claude
+__pycache__/
+*.pyc
 .parity/
 output_comparisons/
-tests
-tools
 
-# Generated example outputs
+# Generated example outputs (keep only the 5 lightweight PNG previews referenced in docs)
 examples/*.png
 examples/*.pdf
-!examples/reference.png
-!examples/showcase*.png
-!examples/showcase*.pdf
-!examples/test_01.png
-!examples/test_01.pdf
-!examples/test_image_color2.png
-!examples/test_image_color2.pdf
+!examples/01_shipping_label.png
+!examples/02_barcodes_gallery.png
+!examples/03_templates_and_logic.png
+!examples/04_shapes_and_color.png
+!examples/05_custom_fonts_and_unicode.png

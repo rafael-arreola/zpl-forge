@@ -13,13 +13,19 @@
 
 mod backend;
 mod common;
+mod diagnostics;
 #[allow(clippy::module_inception)]
 mod engine;
 pub(crate) mod font;
 mod intr;
 mod state;
+mod text_block;
 
-pub use backend::ZplForgeBackend;
-pub use common::{Barcode1DKind, Resolution, TextBlock, Unit, ZplInstruction};
+pub use backend::{BarcodeDraw, BarcodeSpec, ShapeStyle, TextDraw, ZplForgeBackend};
+pub use common::{
+    AztecConfig, Barcode1DConfig, Barcode1DKind, CodablockConfig, Code39Config, Code49Config,
+    Code128Config, DataMatrixConfig, Gs1DataBarConfig, MaxiCodeConfig, MicroPdf417Config,
+    Pdf417Config, QrCodeConfig, Resolution, Tlc39Config, Unit,
+};
 pub use engine::ZplEngine;
 pub use font::FontManager;

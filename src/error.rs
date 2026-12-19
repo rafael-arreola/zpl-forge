@@ -3,13 +3,22 @@
 use thiserror::Error;
 
 /// Errors that can occur during ZPL parsing and rendering.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ZplError {
     /// Error during the parsing phase (nom).
-    #[error("Parse error at line {line}: {message}")]
+    #[error(
+        "Parse error at line {line}, column {column} (byte {offset}): {message} [near `{snippet}`]"
+    )]
     ParseError {
-        /// Line number where the error occurred.
+        /// 1-based line number where the error occurred.
         line: usize,
+        /// 1-based column number (in Unicode scalar values) where the error occurred.
+        column: usize,
+        /// 0-based byte offset into the input string where the error occurred.
+        offset: usize,
+        /// Short excerpt of the input around the error location.
+        snippet: String,
         /// Description of the parse failure.
         message: String,
     },

@@ -1,5 +1,6 @@
 /// 1-D barcode symbologies that share the generic rendering pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Barcode1DKind {
     /// `^BE` — EAN-13 (retail).
     Ean13,
@@ -13,7 +14,7 @@ pub enum Barcode1DKind {
     Interleaved2of5,
     /// `^BA` — Code 93.
     Code93,
-    /// `^BB` — Codabar.
+    /// `^BK` — ANSI Codabar.
     Codabar,
     /// `^BM` — MSI / Modified Plessey.
     Msi,
@@ -23,6 +24,18 @@ pub enum Barcode1DKind {
     GS1DataBar,
     /// `^BS` — UPC/EAN 2 and 5 digit supplemental extensions.
     Extension25,
+    /// `^B1` — Code 11.
+    Code11,
+    /// `^B5` — PLANET Code.
+    Planet,
+    /// `^BI` — Industrial 2 of 5.
+    Industrial2of5,
+    /// `^BJ` — Standard 2 of 5.
+    Standard2of5,
+    /// `^BL` — LOGMARS.
+    Logmars,
+    /// `^BP` — Plessey.
+    Plessey,
 }
 
 /// Represents text justification options in ZPL.
