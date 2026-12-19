@@ -1434,47 +1434,54 @@ mod tests {
 
     #[test]
     fn custom_lato_font_subsets_dramatically() {
-        let lato_path = format!("{}/examples/fonts/Lato.ttf", env!("CARGO_MANIFEST_DIR"));
-        let lato_bytes = std::fs::read(lato_path).unwrap();
-        let raw_len = lato_bytes.len();
+        let assert_custom_ttf_subset = |name: &str, font_bytes: Vec<u8>, max_pdf_bytes: usize| {
+            let raw_len = font_bytes.len();
+            let mut fm = FontManager::default();
+            fm.register_font_bytes(name, font_bytes, '0', '0').unwrap();
 
-        let mut fm = FontManager::default();
-        fm.register_font_bytes("Lato", lato_bytes, '0', '0')
+            let mut b = PdfNativeBackend::new();
+            b.setup_page(812.0, 1218.0, 203.0);
+            b.setup_font_manager(Arc::new(fm));
+            b.draw_text(&TextDraw::new(
+                20,
+                20,
+                '0',
+                Some(40),
+                None,
+                'N',
+                "Shipping Label #42",
+                false,
+                None,
+            ))
             .unwrap();
+            let pdf = b.finalize().unwrap();
+            eprintln!(
+                "[subset] custom {name} (raw {raw_len} B) PDF size = {} bytes",
+                pdf.len()
+            );
+            assert!(
+                pdf.len() < max_pdf_bytes,
+                "expected subsetted {name} PDF < {max_pdf_bytes} B, got {} bytes",
+                pdf.len()
+            );
+            let doc = Document::load_mem(&pdf).unwrap();
+            let font_id = font_dict_for(&doc)
+                .get(b"F0")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            assert_type0_font_structure(&doc, font_id, false, true);
+        };
 
-        let mut b = PdfNativeBackend::new();
-        b.setup_page(812.0, 1218.0, 203.0);
-        b.setup_font_manager(Arc::new(fm));
-        b.draw_text(&TextDraw::new(
-            20,
-            20,
-            '0',
-            Some(40),
-            None,
-            'N',
-            "Shipping Label #42",
-            false,
-            None,
-        ))
-        .unwrap();
-        let pdf = b.finalize().unwrap();
-        eprintln!(
-            "[subset] custom Lato.ttf (raw {} B) PDF size = {} bytes",
-            raw_len,
-            pdf.len()
-        );
-        assert!(
-            pdf.len() < 25_000,
-            "expected subsetted Lato PDF < 25 KB, got {} bytes",
-            pdf.len()
-        );
-        let doc = Document::load_mem(&pdf).unwrap();
-        let font_id = font_dict_for(&doc)
-            .get(b"F0")
-            .unwrap()
-            .as_reference()
-            .unwrap();
-        assert_type0_font_structure(&doc, font_id, false, true);
+        let embedded_ttf = include_bytes!("../../assets/IosevkaTermSlab-Regular.ttf").to_vec();
+        assert_custom_ttf_subset("IosevkaTermSlab-Regular.ttf", embedded_ttf, 15_000);
+
+        let lato_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fonts/Lato.ttf");
+        if lato_path.exists() {
+            let lato_bytes = std::fs::read(&lato_path).unwrap();
+            assert_custom_ttf_subset("Lato", lato_bytes, 25_000);
+        }
     }
 
     #[test]
@@ -1529,40 +1536,136 @@ mod tests {
         );
     }
 
+    fn inject_format0_kern_table(
+        base: &[u8],
+        left_ch: char,
+        right_ch: char,
+        value: i16,
+    ) -> Vec<u8> {
+        let font = ab_glyph::FontRef::try_from_slice(base).unwrap();
+        let left_gid = font.glyph_id(left_ch).0;
+        let right_gid = font.glyph_id(right_ch).0;
+        assert_ne!(left_gid, 0, "left glyph not found in base font");
+        assert_ne!(right_gid, 0, "right glyph not found in base font");
+
+        let old_num_tables = u16::from_be_bytes([base[4], base[5]]) as usize;
+        let mut records = Vec::with_capacity(old_num_tables + 1);
+        for i in 0..old_num_tables {
+            let rec = 12 + i * 16;
+            let tag: [u8; 4] = base[rec..rec + 4].try_into().unwrap();
+            assert_ne!(&tag, b"kern", "base font already contains a kern table");
+            let checksum = u32::from_be_bytes(base[rec + 4..rec + 8].try_into().unwrap());
+            let offset = u32::from_be_bytes(base[rec + 8..rec + 12].try_into().unwrap());
+            let length = u32::from_be_bytes(base[rec + 12..rec + 16].try_into().unwrap());
+            records.push((tag, checksum, offset + 16, length));
+        }
+
+        // Windows-format `kern` table: version 0, 1 subtable, format 0 horizontal coverage.
+        let mut kern_table = Vec::with_capacity(24);
+        kern_table.extend_from_slice(&0u16.to_be_bytes());
+        kern_table.extend_from_slice(&1u16.to_be_bytes());
+        kern_table.extend_from_slice(&0u16.to_be_bytes());
+        kern_table.extend_from_slice(&20u16.to_be_bytes());
+        kern_table.extend_from_slice(&0x0001u16.to_be_bytes());
+        kern_table.extend_from_slice(&1u16.to_be_bytes());
+        kern_table.extend_from_slice(&6u16.to_be_bytes());
+        kern_table.extend_from_slice(&0u16.to_be_bytes());
+        kern_table.extend_from_slice(&0u16.to_be_bytes());
+        kern_table.extend_from_slice(&left_gid.to_be_bytes());
+        kern_table.extend_from_slice(&right_gid.to_be_bytes());
+        kern_table.extend_from_slice(&value.to_be_bytes());
+
+        let kern_checksum = kern_table
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(0u32, |acc, &c| acc.wrapping_add(u32::from_be_bytes(c)));
+
+        let old_dir_end = 12 + old_num_tables * 16;
+        let body = &base[old_dir_end..];
+        let new_dir_end = old_dir_end + 16;
+        let padded_body_len = (body.len() + 3) & !3;
+        let kern_offset = (new_dir_end + padded_body_len) as u32;
+
+        records.push((
+            *b"kern",
+            kern_checksum,
+            kern_offset,
+            kern_table.len() as u32,
+        ));
+        records.sort_by_key(|r| r.0);
+
+        let new_num_tables = (old_num_tables + 1) as u16;
+        let entry_selector = new_num_tables.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = new_num_tables * 16 - search_range;
+
+        let mut out = Vec::with_capacity(new_dir_end + padded_body_len + kern_table.len());
+        out.extend_from_slice(&base[0..4]);
+        out.extend_from_slice(&new_num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        for (tag, checksum, offset, length) in records {
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(&checksum.to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(&length.to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out.resize(new_dir_end + padded_body_len, 0);
+        out.extend_from_slice(&kern_table);
+        out
+    }
+
     #[test]
     fn kerned_tj_emits_adjustments_for_kern_pairs() {
-        // Ubuntu.ttf includes a legacy `kern` table read by ab_glyph::Font::kern_unscaled.
-        let ubuntu_path = format!("{}/examples/fonts/Ubuntu.ttf", env!("CARGO_MANIFEST_DIR"));
-        let ubuntu_bytes = std::fs::read(ubuntu_path).unwrap();
-        let mut fm = FontManager::default();
-        fm.register_font_bytes("Ubuntu", ubuntu_bytes, '0', '0')
-            .unwrap();
+        let assert_kerned_tj = |name: &str, font_bytes: Vec<u8>, sample: &str| {
+            let mut fm = FontManager::default();
+            fm.register_font_bytes(name, font_bytes, '0', '0').unwrap();
 
-        let mut b = PdfNativeBackend::new().with_compression(Compression::none());
-        b.setup_page(400.0, 200.0, 203.0);
-        b.setup_font_manager(Arc::new(fm));
-        b.draw_text(&TextDraw::new(
-            10,
-            20,
-            '0',
-            Some(40),
-            None,
-            'N',
-            "AVToWa",
-            false,
-            None,
-        ))
-        .unwrap();
-        let s = String::from_utf8_lossy(&b.content);
-        assert!(
-            s.contains("[<") && s.contains(">] TJ\n"),
-            "expected TJ array:\n{s}"
+            let mut b = PdfNativeBackend::new().with_compression(Compression::none());
+            b.setup_page(400.0, 200.0, 203.0);
+            b.setup_font_manager(Arc::new(fm));
+            b.draw_text(&TextDraw::new(
+                10,
+                20,
+                '0',
+                Some(40),
+                None,
+                'N',
+                sample,
+                false,
+                None,
+            ))
+            .unwrap();
+            let s = String::from_utf8_lossy(&b.content);
+            assert!(
+                s.contains("[<") && s.contains(">] TJ\n"),
+                "{name}: expected TJ array:\n{s}"
+            );
+            // At least one kerning adjustment number must appear between hex runs.
+            assert!(
+                s.contains("> ") && s.contains(" <"),
+                "{name}: expected kern adjustment in TJ:\n{s}"
+            );
+        };
+
+        let kerned_bytes = inject_format0_kern_table(
+            include_bytes!("../../assets/IosevkaTermSlab-Regular.ttf"),
+            'A',
+            'V',
+            -120,
         );
-        // At least one kerning adjustment number must appear between hex runs.
-        assert!(
-            s.contains("> ") && s.contains(" <"),
-            "expected kern adjustment in TJ:\n{s}"
-        );
+        assert_kerned_tj("IosevkaKerned", kerned_bytes, "AVToWa");
+
+        // Ubuntu.ttf includes a legacy `kern` table read by ab_glyph::Font::kern_unscaled.
+        let ubuntu_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fonts/Ubuntu.ttf");
+        if ubuntu_path.exists() {
+            let ubuntu_bytes = std::fs::read(&ubuntu_path).unwrap();
+            assert_kerned_tj("Ubuntu", ubuntu_bytes, "AVToWa");
+        }
     }
 
     #[test]
