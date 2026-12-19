@@ -41,7 +41,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-zpl-forge = "0.3.2"
+zpl-forge = "0.4.0"
 ```
 
 ### Cargo Features
@@ -57,7 +57,7 @@ Disable defaults if you only need a minimal footprint:
 
 ```toml
 [dependencies]
-zpl-forge = { version = "0.3.2", default-features = false, features = ["pdf"] }
+zpl-forge = { version = "0.4.0", default-features = false, features = ["pdf"] }
 ```
 
 ## Quick Start
